@@ -30,3 +30,6 @@ LAKEBASE_ENDPOINT_ID="${LAKEBASE_ENDPOINT_ID:-dev}"
 
 # Assume the shared schema-owner role created by the workshop notebooks.
 LAKEBASE_PG_OPTIONS="${LAKEBASE_PG_OPTIONS:--c role=datacart_storefront_owner}"
+
+# Databricks App name for `make deploy` (2-30 lowercase letters, digits, hyphens).
+LAKEBASE_APP_NAME="${LAKEBASE_APP_NAME:-}"

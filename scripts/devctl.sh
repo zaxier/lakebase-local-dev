@@ -29,6 +29,10 @@ Commands (same as the make targets):
   compose <args>      docker runtime: run a Compose command scoped to this worktree
   dev-down            Stop this checkout's development services
   dev-destroy         Stop and delete local data (docker volumes / native session logs)
+  bundle-validate     Strict-validate databricks.yml using lakebase.config
+  deploy              Prepare Lakebase DB (role, migrations, seed) and deploy the Databricks App
+  deploy-db           Prepare Lakebase DB only (owner role, Alembic upgrade head, seed)
+  deploy-app          Build frontend, bundle-deploy the Databricks App, grant SP role, and run it
   check               Runtime-independent checks plus the configured runtime's checks
   check-common        Runtime-independent checks only
 EOF
@@ -194,6 +198,10 @@ case "$command_name" in
     -h | --help | help) usage ;;
     init) exec bash "$SCRIPT_DIR/init.sh" "$@" ;;
     status) show_status ;;
+    bundle-validate) exec bash "$SCRIPT_DIR/deploy.sh" validate "$@" ;;
+    deploy) exec bash "$SCRIPT_DIR/deploy.sh" all "$@" ;;
+    deploy-db) exec bash "$SCRIPT_DIR/deploy.sh" db "$@" ;;
+    deploy-app) exec bash "$SCRIPT_DIR/deploy.sh" app "$@" ;;
     check-common) check_common ;;
     check)
         require_runtime

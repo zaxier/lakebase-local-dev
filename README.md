@@ -76,6 +76,8 @@ worktree's settings: `make init` offers to copy them.
 | `make url` | Storefront URL from Compose | Storefront URL from the session |
 | `make compose ARGS='...'` | Scoped Compose command | Not available; logs are under `.dev/<context-id>/` |
 | `make dev-down` / `make dev-destroy` | Stop / also delete volumes | Stop / also delete session logs |
+| `make deploy` / `make deploy-db` / `make deploy-app` | Prepare Lakebase DB and deploy Databricks App via DAB | Same (uses `.venv` for DB setup) |
+| `make bundle-validate` | Strict-validate `databricks.yml` using `lakebase.config` | Same |
 | `make check` | Common checks plus Compose configuration | Common checks plus PGlite integration tests and a frontend build |
 
 Every `make <target>` also works as `bash scripts/devctl.sh <target>`.
@@ -110,6 +112,31 @@ user folder; Windows protects them through inherited NTFS permissions rather
 than POSIX mode bits.
 
 ## Prepare a Databricks workspace
+
+### Option A: Deploy locally with Databricks Asset Bundles (`make deploy`)
+
+Once a Lakebase project exists, you can prepare its database and deploy the
+Databricks App directly from your local checkout using `lakebase.config` — no
+workspace Git folder or manual notebook edits required.
+
+1. Set `LAKEBASE_PROFILE`, `LAKEBASE_PROJECT_NAME`, and `LAKEBASE_APP_NAME`
+   (2–30 lowercase letters, digits, or hyphens) via `make init` or in
+   `lakebase.config`:
+   ```bash
+   make init ARGS='--yes --app-name datacart-storefront-me'
+   ```
+2. Validate and deploy:
+   ```bash
+   make bundle-validate   # build frontend/dist and strict-validate databricks.yml
+   make deploy            # run deploy-db (role, Alembic, seed) then deploy-app
+   ```
+   You can also run `make deploy-db` or `make deploy-app` independently, or pass
+   `ARGS='--target prod'` / `ARGS='--skip-build'`. If `LAKEBASE_APP_NAME`
+   already exists on the same Lakebase database (for example from an earlier
+   notebook run), `make deploy-app` automatically binds it to the bundle before
+   deploying.
+
+### Option B: Workshop notebooks
 
 Start with [notebook 0, Run all](notebooks/0_run_all.py), to create/reuse the
 Lakebase project, apply migrations and seed data, and deploy the app with one
@@ -297,8 +324,8 @@ make check-common   # hooks, make init, dispatch, naming, and lockfile checks on
   beyond the core migrations.
 - Lakebase requires an existing project, selected CLI profile, and the configured
   group role. Credentials expire after about an hour; use `make refresh-lakebase`.
-- Deployment configuration is a template: supply `project_id` explicitly (for
-  example, `--var project_id=<project-id>`), review the workspace host and group
-  role, and build the frontend before deploying. The bundle name is now
-  `datacart-storefront`; existing deployments under a different bundle name keep
-  their original state and require an explicit migration if they are to be reused.
+- Deployment uses `databricks.yml` + `make deploy` with settings from
+  `lakebase.config` (or `--var` flags when running `databricks bundle`
+  directly). The bundle name is `datacart-storefront`; existing deployments
+  under a different bundle name keep their original state and require an
+  explicit migration if they are to be reused.

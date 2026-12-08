@@ -1,34 +1,27 @@
 resources:
   apps:
     datacart_storefront:
-      name: "storefront-${workspace.current_user.id}"
-      description: "DataCart Storefront — ${workspace.current_user.name.givenName} ${workspace.current_user.name.familyName}"
+      name: ${var.app_name}
+      description: "DataCart Storefront"
       source_code_path: ${workspace.file_path}
-      # The native binding creates the app service principal's login and injects
-      # PGHOST/PGPORT/PGUSER/PGDATABASE/PGSSLMODE. Database sessions authenticate
-      # with the app's OAuth token but use the workspace group's OAuth role below,
-      # so Alembic and runtime-created objects share a stable owner.
+      # The native binding injects PGHOST/PGPORT/PGUSER/PGDATABASE/PGSSLMODE at
+      # runtime. The app authenticates with short-lived OAuth tokens minted for
+      # ENDPOINT_NAME and assumes the shared owner role via PGOPTIONS.
       resources:
         - name: postgres
           postgres:
-            branch: projects/${var.project_id}/branches/production
-            database: projects/${var.project_id}/branches/production/databases/databricks-postgres
+            branch: projects/${var.project_id}/branches/${var.branch_id}
+            database: projects/${var.project_id}/branches/${var.branch_id}/databases/${var.database_id}
             permission: CAN_CONNECT_AND_CREATE
-      # The binding injects PGHOST/PGUSER/PGDATABASE/etc. It does NOT inject the
-      # endpoint resource path, which the app needs to mint short-lived OAuth DB
-      # tokens (generate_database_credential) — tokens expire hourly, so this is
-      # supplied as config, not a static password. DB_SCHEMA names the workshop
-      # schema the storefront reads/writes.
       config:
+        command:
+          - "sh"
+          - "-c"
+          - 'python -m alembic upgrade head && exec python -m uvicorn app:app --host 0.0.0.0 --port "${DATABRICKS_APP_PORT:-8000}"'
         env:
           - name: ENDPOINT_NAME
             value: ${var.endpoint_name}
           - name: DB_SCHEMA
-            value: ecommerce
-          - name: LAKEBASE_PG_ROLE
-            value: lakebase-app-schema-owner
-      # First deploy must leave the app stopped. Add the newly created app service
-      # principal to the workspace group, then run the app so Alembic can log in
-      # as lakebase-app-schema-owner.
-      lifecycle:
-        started: false
+            value: ${var.db_schema}
+          - name: PGOPTIONS
+            value: ${var.pg_options}

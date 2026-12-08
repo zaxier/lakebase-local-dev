@@ -2,18 +2,58 @@ bundle:
   name: datacart-storefront
   engine: direct
 
-# The Lakebase project is provisioned outside this bundle so its OAuth group
-# role can exist before the app service principal is created. These variables
-# bind the app to that existing project's production resources.
+# Variables are supplied from lakebase.config via `make deploy` (or --var flags
+# when calling `databricks bundle` directly). The target workspace comes from
+# your Databricks CLI profile (--profile / DATABRICKS_CONFIG_PROFILE).
 variables:
   project_id:
     description: Existing Lakebase project slug.
+  branch_id:
+    description: Lakebase branch ID to bind the app to.
+    default: production
+  database_id:
+    description: Lakebase API database resource ID on the target branch.
+    default: databricks-postgres
   endpoint_name:
-    description: Full resource path of the project's production read-write endpoint.
-    default: projects/${var.project_id}/branches/production/endpoints/primary
+    description: Full resource path of the target branch's read-write endpoint.
+    default: projects/${var.project_id}/branches/${var.branch_id}/endpoints/primary
+  app_name:
+    description: Databricks App name (2-30 lowercase letters, digits, or hyphens).
+    default: storefront-${workspace.current_user.id}
+  db_schema:
+    description: PostgreSQL schema owned by the storefront.
+    default: ecommerce
+  pg_options:
+    description: PostgreSQL session options (for example, shared schema owner role).
+    default: -c role=datacart_storefront_owner
 
 include:
   - resources/*.yml
+
+sync:
+  include:
+    - frontend/dist/**
+  exclude:
+    - frontend/src/**
+    - frontend/public/**
+    - frontend/Dockerfile
+    - frontend/nginx.conf
+    - frontend/dev.mjs
+    - frontend/index.html
+    - frontend/package.json
+    - frontend/package-lock.json
+    - frontend/tsconfig.json
+    - frontend/vite.config.ts
+    - notebooks/**
+    - tests/**
+    - scripts/**
+    - .githooks/**
+    - lakebase.config.example
+    - Dockerfile
+    - compose.yaml
+    - compose.lakebase.yaml
+    - Makefile
+    - README.md
 
 targets:
   dev:
@@ -21,4 +61,7 @@ targets:
     mode: development
     workspace:
       root_path: /Workspace/Users/${workspace.current_user.userName}/.bundle/${bundle.name}/${bundle.target}
-      host: https://fevm-infomedia-lakebase.cloud.databricks.com
+  prod:
+    mode: production
+    workspace:
+      root_path: /Workspace/Shared/.bundle/${bundle.name}/${bundle.target}

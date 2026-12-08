@@ -12,9 +12,9 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=scripts/dev-common.sh
 source "$SCRIPT_DIR/dev-common.sh"
 
-KEYS="DEV_PLATFORM DEV_RUNTIME LAKEBASE_PROJECT_NAME LAKEBASE_PROFILE LAKEBASE_PG_ROLE LAKEBASE_PARENT_BRANCH LAKEBASE_DATABASE LAKEBASE_BRANCH_TTL LAKEBASE_ENDPOINT_ID LAKEBASE_PG_OPTIONS"
+KEYS="DEV_PLATFORM DEV_RUNTIME LAKEBASE_PROJECT_NAME LAKEBASE_PROFILE LAKEBASE_PG_ROLE LAKEBASE_PARENT_BRANCH LAKEBASE_DATABASE LAKEBASE_BRANCH_TTL LAKEBASE_ENDPOINT_ID LAKEBASE_PG_OPTIONS LAKEBASE_APP_NAME"
 LAKEBASE_KEYS="LAKEBASE_PROJECT_NAME LAKEBASE_PROFILE LAKEBASE_PG_ROLE"
-ADVANCED_KEYS="LAKEBASE_PARENT_BRANCH LAKEBASE_DATABASE LAKEBASE_BRANCH_TTL LAKEBASE_ENDPOINT_ID LAKEBASE_PG_OPTIONS"
+ADVANCED_KEYS="LAKEBASE_PARENT_BRANCH LAKEBASE_DATABASE LAKEBASE_BRANCH_TTL LAKEBASE_ENDPOINT_ID LAKEBASE_PG_OPTIONS LAKEBASE_APP_NAME"
 
 usage() {
     cat <<'EOF'
@@ -33,7 +33,7 @@ Lakebase (optional; needed only for make dev-lakebase):
   --pg-role ROLE                   PostgreSQL OAuth role, usually your workspace user
   --pg-role-from-profile           Use the profile's signed-in Databricks user as the role
   --parent-branch NAME  --database NAME  --branch-ttl SECONDSs
-  --endpoint-id ID      --pg-options OPTIONS
+  --endpoint-id ID      --pg-options OPTIONS  --app-name NAME
   --skip-lakebase                  Do not ask about Lakebase; keep current (or --from) values
                                    plus any Lakebase flags given
 
@@ -110,6 +110,7 @@ while [[ $# -gt 0 ]]; do
         --database) need_value "$@"; put FLAG_LAKEBASE_DATABASE "$2"; shift ;;
         --branch-ttl) need_value "$@"; put FLAG_LAKEBASE_BRANCH_TTL "$2"; shift ;;
         --endpoint-id) need_value "$@"; put FLAG_LAKEBASE_ENDPOINT_ID "$2"; shift ;;
+        --app-name) need_value "$@"; put FLAG_LAKEBASE_APP_NAME "$2"; shift ;;
         --pg-options)
             [[ $# -ge 2 ]] || usage_error "--pg-options requires a value"
             put FLAG_LAKEBASE_PG_OPTIONS "$2"
@@ -162,6 +163,10 @@ validation_error() {
             [[ -z "$value" || "$value" =~ ^[0-9]+s$ ]] ||
                 printf 'branch TTL must be a number of seconds such as 21600s (got %s)' "$value"
             ;;
+        LAKEBASE_APP_NAME)
+            [[ -z "$value" || "$value" =~ ^[a-z][a-z0-9-]{0,28}[a-z0-9]$ ]] ||
+                printf 'app name must be 2-30 lowercase letters, digits, or hyphens (got %s)' "$value"
+            ;;
         LAKEBASE_PG_OPTIONS | LAKEBASE_PG_ROLE) ;;
         *)
             [[ ! "$value" =~ [[:space:]/] ]] ||
@@ -206,7 +211,7 @@ for key in $KEYS; do
     put "NEW_$key" "$(config_file_value "$SEED_FILE" "$key" "$(get "DEFAULT_$key")")"
 done
 
-for key in DEV_RUNTIME DEV_PLATFORM LAKEBASE_PROJECT_NAME LAKEBASE_PROFILE LAKEBASE_PG_ROLE; do
+for key in DEV_RUNTIME DEV_PLATFORM LAKEBASE_PROJECT_NAME LAKEBASE_PROFILE LAKEBASE_PG_ROLE LAKEBASE_APP_NAME; do
     env_value="$(printenv "$key" 2>/dev/null | tr -d '\r' || true)"
     if [[ -z "$(get "FLAG_$key")" && -n "$env_value" ]]; then
         put "FLAG_$key" "$env_value"
@@ -566,6 +571,7 @@ if [[ "$configure_lakebase" == "true" ]]; then
         prompt_validated NEW_LAKEBASE_BRANCH_TTL LAKEBASE_BRANCH_TTL "Development branch TTL" "$NEW_LAKEBASE_BRANCH_TTL"
         prompt_validated NEW_LAKEBASE_ENDPOINT_ID LAKEBASE_ENDPOINT_ID "Endpoint ID to create if none exists" "$NEW_LAKEBASE_ENDPOINT_ID"
         prompt_validated NEW_LAKEBASE_PG_OPTIONS LAKEBASE_PG_OPTIONS "PostgreSQL session options (- for none)" "$NEW_LAKEBASE_PG_OPTIONS"
+        prompt_validated NEW_LAKEBASE_APP_NAME LAKEBASE_APP_NAME "Databricks App name for make deploy (2-30 chars; - clears)" "$NEW_LAKEBASE_APP_NAME"
     fi
 elif [[ "$ROLE_FROM_PROFILE" == "true" ]]; then
     [[ -n "$NEW_LAKEBASE_PROFILE" ]] || usage_error "--pg-role-from-profile needs --profile (or LAKEBASE_PROFILE)"

@@ -72,10 +72,11 @@ class InitTests(unittest.TestCase):
         self.init("-y", "--runtime", "docker", "--skip-lakebase", "--no-probe", "--platform", "macos")
         with self.config.open("a", newline="\n") as handle:
             handle.write('MY_EXTRA_SETTING="kept"\n')
-        result = self.init("-y", "--no-probe", "--project", "projects/demo-a", "--branch-ttl", "3600s")
+        result = self.init("-y", "--no-probe", "--project", "projects/demo-a", "--branch-ttl", "3600s", "--app-name", "datacart-demo")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(self.value("LAKEBASE_PROJECT_NAME"), "demo-a")
         self.assertEqual(self.value("LAKEBASE_BRANCH_TTL"), "3600s")
+        self.assertEqual(self.value("LAKEBASE_APP_NAME"), "datacart-demo")
         self.assertEqual(self.value("DEV_RUNTIME"), "docker")
         self.assertEqual(self.value("DEV_PLATFORM"), "macos")
         self.assertEqual(self.value("MY_EXTRA_SETTING"), "kept")
@@ -95,7 +96,8 @@ class InitTests(unittest.TestCase):
         before = self.config.read_bytes()
         for args in (("--runtime", "podman"), ("--project", 'x"y'), ("--pg-role", "$(id)"),
                      ("--pg-options", "-c x=}"), ("--branch-ttl", "6h"), ("--platform", "beos"),
-                     ("--profile", "two words"), ("--bogus",)):
+                     ("--profile", "two words"), ("--app-name", "UPPERCASE"),
+                     ("--app-name", "a" * 31), ("--bogus",)):
             result = self.init("-y", "--no-probe", *args)
             self.assertEqual(result.returncode, 2, (args, result.stderr))
         self.assertEqual(self.config.read_bytes(), before)

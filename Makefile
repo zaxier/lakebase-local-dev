@@ -19,7 +19,7 @@ ifdef DEV_PLATFORM
 export DEV_PLATFORM
 endif
 
-.PHONY: help status init dev-local dev-lakebase refresh-lakebase url compose dev-down dev-destroy hooks-install hooks-uninstall check check-common
+.PHONY: help status init dev-local dev-lakebase refresh-lakebase url compose dev-down dev-destroy hooks-install hooks-uninstall bundle-validate deploy deploy-db deploy-app check check-common
 
 .DEFAULT_GOAL := help
 
@@ -61,6 +61,18 @@ hooks-install: ## Install standard Git hooks, preserving existing hooks
 
 hooks-uninstall: ## Remove DataCart hooks and restore previous Git settings
 	@bash scripts/manage-post-checkout-hook.sh uninstall
+
+bundle-validate: ## Strict-validate databricks.yml using lakebase.config
+	@$(DEVCTL) bundle-validate $(ARGS)
+
+deploy: ## Prepare Lakebase DB (role, migrations, seed) and deploy the Databricks App via DAB
+	@$(DEVCTL) deploy $(ARGS)
+
+deploy-db: ## Prepare Lakebase DB only (owner role, Alembic upgrade head, seed)
+	@$(DEVCTL) deploy-db $(ARGS)
+
+deploy-app: ## Build frontend, bundle-deploy the Databricks App, grant SP role, and run it
+	@$(DEVCTL) deploy-app $(ARGS)
 
 check: ## Runtime-independent checks plus the configured runtime's checks
 	@$(DEVCTL) check

@@ -9,7 +9,7 @@ logger = logging.getLogger(__name__)
 DB_SCHEMA = os.environ.get("DB_SCHEMA", "ecommerce")
 IS_PGLITE = os.environ.get("DB_MODE") == "pglite"
 password = os.environ.get("PGPASSWORD")
-group_role = os.environ.get("LAKEBASE_PG_ROLE")
+group_role = os.environ.get("LAKEBASE_PG_ROLE") or os.environ.get("PGUSER")
 
 ENDPOINT_NAME = os.environ.get("ENDPOINT_NAME")
 w = None if password is not None else get_workspace_client()
@@ -17,13 +17,14 @@ w = None if password is not None else get_workspace_client()
 # Connection details come entirely from the environment. When the app is bound
 # to its Lakebase project as a resource (see resources/datacart_storefront.app.yml),
 # the Apps platform injects PGHOST/PGPORT/PGUSER/PGDATABASE/PGSSLMODE at runtime.
-# The app mints a credential as its service principal but logs in as the OAuth
-# group role from LAKEBASE_PG_ROLE. Local PostgreSQL (Docker) and PGlite (native)
-# use PGUSER/PGPASSWORD.
+# The app mints a credential as its service principal and logs in as
+# LAKEBASE_PG_ROLE (if set) or the injected PGUSER service principal identity,
+# assuming the shared owner role via PGOPTIONS. Local PostgreSQL (Docker) and
+# PGlite (native) use PGUSER/PGPASSWORD.
 if password is None and not ENDPOINT_NAME:
     raise RuntimeError("ENDPOINT_NAME is required when PGPASSWORD is not set")
 if password is None and not group_role:
-    raise RuntimeError("LAKEBASE_PG_ROLE is required when PGPASSWORD is not set")
+    raise RuntimeError("LAKEBASE_PG_ROLE or PGUSER is required when PGPASSWORD is not set")
 LAKEBASE_PROJECT = ENDPOINT_NAME.split("/")[1] if ENDPOINT_NAME else None
 
 username = os.environ["PGUSER"] if password is not None else group_role
