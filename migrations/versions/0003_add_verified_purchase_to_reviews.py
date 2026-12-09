@@ -19,7 +19,27 @@ SCHEMA = "ecommerce"
 
 def upgrade() -> None:
     op.execute(
-        f'ALTER TABLE "{SCHEMA}".reviews ADD COLUMN verified_purchase BOOLEAN NOT NULL'
+        f'ALTER TABLE "{SCHEMA}".reviews ADD COLUMN IF NOT EXISTS verified_purchase BOOLEAN'
+    )
+    op.execute(
+        f"""
+        UPDATE "{SCHEMA}".reviews r
+        SET verified_purchase = EXISTS (
+            SELECT 1
+            FROM "{SCHEMA}".orders o
+            LEFT JOIN "{SCHEMA}".order_items oi ON oi.order_id = o.id
+            WHERE o.customer_id = r.customer_id
+              AND o.status <> 'cancelled'
+              AND (o.product_id = r.product_id OR oi.product_id = r.product_id)
+        )
+        WHERE r.verified_purchase IS NULL
+        """
+    )
+    op.execute(
+        f'ALTER TABLE "{SCHEMA}".reviews ALTER COLUMN verified_purchase SET DEFAULT FALSE'
+    )
+    op.execute(
+        f'ALTER TABLE "{SCHEMA}".reviews ALTER COLUMN verified_purchase SET NOT NULL'
     )
 
 
