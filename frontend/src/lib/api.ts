@@ -31,6 +31,7 @@ export interface Review {
   comment: string;
   review_date: string | null;
   reviewer: string;
+  verified_purchase?: boolean;
 }
 
 export interface ProductDetail {

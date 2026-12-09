@@ -29,6 +29,39 @@ class ReviewIn(BaseModel):
     comment: str = Field(min_length=1, max_length=2000)
 
 
+def _has_purchased(cur, customer_id: int, product_id: int) -> bool:
+    """Return True when the customer has a non-cancelled order for the product."""
+    if table_exists("order_items", cur.connection):
+        cur.execute(
+            f"""
+            SELECT EXISTS (
+                SELECT 1
+                FROM {DB_SCHEMA}.orders o
+                LEFT JOIN {DB_SCHEMA}.order_items oi ON oi.order_id = o.id
+                WHERE o.customer_id = %s
+                  AND o.status <> 'cancelled'
+                  AND (o.product_id = %s OR oi.product_id = %s)
+            )
+            """,
+            (customer_id, product_id, product_id),
+        )
+    else:
+        cur.execute(
+            f"""
+            SELECT EXISTS (
+                SELECT 1
+                FROM {DB_SCHEMA}.orders o
+                WHERE o.customer_id = %s
+                  AND o.status <> 'cancelled'
+                  AND o.product_id = %s
+            )
+            """,
+            (customer_id, product_id),
+        )
+    row = cur.fetchone()
+    return bool(row and row[0])
+
+
 def _run_list_products(
     *,
     category: str,
@@ -154,6 +187,7 @@ def _run_get_product(
     product_id: int,
     *,
     reviews_active: bool,
+    verified_active: bool,
     loyalty_active: bool,
     description_active: bool,
     promo_table: str | None,
@@ -185,6 +219,7 @@ def _run_get_product(
         promo_select = ""
 
     if reviews_active:
+        verified_json = ", 'verified_purchase', r.verified_purchase" if verified_active else ""
         ctes.append(
             f"""agg AS (
                 SELECT COALESCE(ROUND(AVG(rating)::numeric, 1)::float8, 0) AS avg_rating,
@@ -199,6 +234,7 @@ def _run_get_product(
                        r.review_date,
                        to_char(r.review_date AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"') AS review_date_iso,
                        c.name AS reviewer
+                       {", r.verified_purchase" if verified_active else ""}
                 FROM {DB_SCHEMA}.reviews r
                 JOIN {DB_SCHEMA}.customers c ON c.id = r.customer_id
                 WHERE r.product_id = %s
@@ -209,7 +245,7 @@ def _run_get_product(
         params.extend([product_id, product_id])
         agg_join = "CROSS JOIN agg"
         agg_select = ", agg.avg_rating, agg.review_count"
-        reviews_json = """COALESCE(
+        reviews_json = f"""COALESCE(
                 (SELECT json_agg(
                     json_build_object(
                         'id', r.id,
@@ -218,6 +254,7 @@ def _run_get_product(
                         'comment', r.comment,
                         'review_date', r.review_date_iso,
                         'reviewer', r.reviewer
+                        {verified_json}
                     )
                     ORDER BY r.review_date DESC, r.id DESC
                 ) FROM revs r),
@@ -254,6 +291,7 @@ def _run_get_product(
 def get_product(product_id: int):
     """Get full product detail with reviews, rating summary, and promo in one round-trip."""
     reviews_active = reviews_available()
+    verified_active = reviews_active and column_exists("reviews", "verified_purchase")
     loyalty_active = column_exists("customers", "loyalty_points")
     description_active = column_exists("products", "description")
     promo_table = get_promotions_table()
@@ -262,6 +300,7 @@ def get_product(product_id: int):
         payload = _run_get_product(
             product_id,
             reviews_active=reviews_active,
+            verified_active=verified_active,
             loyalty_active=loyalty_active,
             description_active=description_active,
             promo_table=promo_table,
@@ -269,9 +308,11 @@ def get_product(product_id: int):
     except (pg_errors.UndefinedTable, pg_errors.UndefinedColumn) as e:
         logger.warning(f"Optional table/column changed in get_product, refreshing schema: {e}")
         invalidate_cache()
+        refreshed_reviews = reviews_available()
         payload = _run_get_product(
             product_id,
-            reviews_active=reviews_available(),
+            reviews_active=refreshed_reviews,
+            verified_active=refreshed_reviews and column_exists("reviews", "verified_purchase"),
             loyalty_active=column_exists("customers", "loyalty_points"),
             description_active=column_exists("products", "description"),
             promo_table=get_promotions_table(),
@@ -300,14 +341,28 @@ def create_review(product_id: int, review: ReviewIn):
                     if cur.fetchone() is None:
                         raise HTTPException(status_code=404, detail="Product not found")
 
-                    cur.execute(
-                        f"""
-                        INSERT INTO {DB_SCHEMA}.reviews (product_id, customer_id, rating, title, comment)
-                        VALUES (%s, %s, %s, %s, %s)
-                        RETURNING id
-                        """,
-                        (product_id, DEMO_CUSTOMER_ID, review.rating, review.title or None, review.comment),
-                    )
+                    verified_active = column_exists("reviews", "verified_purchase", conn)
+                    if verified_active:
+                        verified = _has_purchased(cur, DEMO_CUSTOMER_ID, product_id)
+                        cur.execute(
+                            f"""
+                            INSERT INTO {DB_SCHEMA}.reviews
+                                (product_id, customer_id, rating, title, comment, verified_purchase)
+                            VALUES (%s, %s, %s, %s, %s, %s)
+                            RETURNING id
+                            """,
+                            (product_id, DEMO_CUSTOMER_ID, review.rating, review.title or None, review.comment, verified),
+                        )
+                    else:
+                        verified = None
+                        cur.execute(
+                            f"""
+                            INSERT INTO {DB_SCHEMA}.reviews (product_id, customer_id, rating, title, comment)
+                            VALUES (%s, %s, %s, %s, %s)
+                            RETURNING id
+                            """,
+                            (product_id, DEMO_CUSTOMER_ID, review.rating, review.title or None, review.comment),
+                        )
                     review_id = cur.fetchone()[0]
     except HTTPException:
         raise
@@ -323,6 +378,8 @@ def create_review(product_id: int, review: ReviewIn):
             raise HTTPException(status_code=503, detail="Reviews are not available for this database yet.")
         raise
 
+    if verified is not None:
+        return {"id": review_id, "verified_purchase": verified}
     return {"id": review_id}
 
 

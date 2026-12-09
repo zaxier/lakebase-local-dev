@@ -1,4 +1,5 @@
 import {
+  Badge,
   Button,
   Card,
   CardContent,
@@ -9,7 +10,7 @@ import {
   Skeleton,
   Textarea,
 } from '@databricks/appkit-ui/react';
-import { ArrowLeft, Info, ShoppingCart, Star, TriangleAlert } from 'lucide-react';
+import { ArrowLeft, BadgeCheck, Info, ShoppingCart, Star, TriangleAlert } from 'lucide-react';
 import { useState, type ReactNode } from 'react';
 import { Link, useParams } from 'react-router';
 import { toast } from 'sonner';
@@ -17,6 +18,7 @@ import { StockBadge, ProductArt, PromoBadge, PriceDisplay, Stars } from '@/compo
 import { postReview, type Product, type ProductDetail, type Review } from '@/lib/api';
 import { formatDate } from '@/lib/format';
 import { useApp } from '@/lib/store';
+import { TONE } from '@/lib/tones';
 import { invalidateFetchCache, useFetch } from '@/lib/useFetch';
 
 export function ProductPage() {
@@ -119,6 +121,11 @@ function ReviewList({ reviews, reviewsActive }: { reviews: Review[]; reviewsActi
               <div className="flex flex-wrap items-center gap-2">
                 <Stars rating={r.rating} size="h-3.5 w-3.5" />
                 {r.title && <span className="font-semibold">{r.title}</span>}
+                {r.verified_purchase && (
+                  <Badge className={`gap-1 ${TONE.success}`}>
+                    <BadgeCheck className="h-3 w-3" /> Verified purchase
+                  </Badge>
+                )}
               </div>
               <p className="text-sm whitespace-pre-line">{r.comment}</p>
               <p className="text-xs text-muted-foreground">
