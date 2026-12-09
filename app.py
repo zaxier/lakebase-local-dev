@@ -60,10 +60,10 @@ def health():
 def ready():
     """Readiness probe: the database answers and the storefront schema exists."""
     from fastapi.responses import JSONResponse
-    from server.db import pool, DB_SCHEMA
+    from server.db import DB_SCHEMA, read_connection
 
     try:
-        with pool.connection() as conn:
+        with read_connection() as conn:
             with conn.cursor() as cur:
                 cur.execute(f"SELECT 1 FROM {DB_SCHEMA}.products LIMIT 1")
                 cur.fetchall()

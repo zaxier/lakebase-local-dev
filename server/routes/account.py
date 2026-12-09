@@ -1,5 +1,5 @@
 from fastapi import APIRouter
-from server.db import pool, DB_SCHEMA
+from server.db import DB_SCHEMA, read_connection
 from server.schema_detector import column_exists, table_exists
 from server.routes.cart import DEMO_CUSTOMER_ID
 
@@ -9,7 +9,7 @@ router = APIRouter(prefix="/account")
 @router.get("")
 def get_account():
     """Return the demo customer's profile with optional loyalty/verified fields."""
-    with pool.connection() as conn:
+    with read_connection() as conn:
         with conn.cursor() as cur:
             cols = ["c.id", "c.name", "c.email"]
             if column_exists("customers", "loyalty_points", conn):

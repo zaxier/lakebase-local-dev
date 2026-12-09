@@ -1,8 +1,10 @@
 import logging
 from fastapi import APIRouter, HTTPException
+from psycopg import errors as pg_errors
 from pydantic import BaseModel
-from server.db import pool, DB_SCHEMA
-from server.schema_detector import column_exists, table_exists, get_promotions_table
+from server.db import DB_SCHEMA, read_connection
+from server.schema_detector import column_exists, get_promotions_table, invalidate_cache, table_exists
+from server.sql_helpers import promos_cte, stock_cte
 
 logger = logging.getLogger(__name__)
 
@@ -19,6 +21,35 @@ class CartItem(BaseModel):
     quantity: int = 1
 
 
+def _fetch_cart_products(product_ids: list[int], promo_table: str | None) -> list[dict]:
+    placeholders = ",".join(["%s"] * len(product_ids))
+    ctes = [stock_cte(DB_SCHEMA)]
+    if promo_table:
+        ctes.append(promos_cte(DB_SCHEMA, promo_table))
+        promo_join = "LEFT JOIN promos pr ON pr.product_id = p.id"
+        promo_select = ", pr.sale_price, pr.badge_text, pr.discount_pct"
+    else:
+        promo_join = ""
+        promo_select = ""
+
+    query = f"""
+        WITH {", ".join(ctes)}
+        SELECT p.id, p.name, p.price, p.category,
+               COALESCE(st.stock, 0) AS stock,
+               st.reorder_level
+               {promo_select}
+        FROM {DB_SCHEMA}.products p
+        LEFT JOIN stock st ON st.product_id = p.id
+        {promo_join}
+        WHERE p.id IN ({placeholders})
+    """
+    with read_connection() as conn:
+        with conn.cursor() as cur:
+            cur.execute(query, product_ids)
+            cols = [d.name for d in cur.description]
+            return [dict(zip(cols, r)) for r in cur.fetchall()]
+
+
 @router.get("")
 def get_cart():
     """Get the current shopping cart with product details and stock checks."""
@@ -28,40 +59,16 @@ def get_cart():
         return {"items": [], "subtotal": 0, "item_count": 0}
 
     product_ids = list(cart.keys())
-    with pool.connection() as conn:
-        with conn.cursor() as cur:
-            placeholders = ",".join(["%s"] * len(product_ids))
-            cur.execute(
-                f"""
-                SELECT p.id, p.name, p.price, p.category,
-                       COALESCE(i.quantity, 0) AS stock,
-                       i.reorder_level
-                FROM {DB_SCHEMA}.products p
-                LEFT JOIN {DB_SCHEMA}.inventory i ON i.product_id = p.id
-                WHERE p.id IN ({placeholders})
-                """,
-                product_ids,
-            )
-            rows = cur.fetchall()
-            cols = [d.name for d in cur.description]
-
-    products_map = {r[0]: dict(zip(cols, r)) for r in rows}
-
-    # Fetch active promotions for sale prices
-    promos: dict[int, dict] = {}
     promo_table = get_promotions_table()
-    if promo_table:
-        try:
-            with pool.connection() as conn2:
-                with conn2.cursor() as cur2:
-                    cur2.execute(
-                        f"SELECT product_id, sale_price, badge_text, discount_pct "
-                        f"FROM {DB_SCHEMA}.{promo_table} WHERE is_active = true"
-                    )
-                    for r in cur2.fetchall():
-                        promos[r[0]] = {"sale_price": float(r[1]) if r[1] else None, "badge_text": r[2], "discount_pct": float(r[3])}
-        except Exception:
-            pass
+    try:
+        rows = _fetch_cart_products(product_ids, promo_table)
+    except (pg_errors.UndefinedTable, pg_errors.UndefinedColumn):
+        if not promo_table:
+            raise
+        invalidate_cache()
+        rows = _fetch_cart_products(product_ids, None)
+
+    products_map = {r["id"]: r for r in rows}
 
     items = []
     subtotal = 0
@@ -70,20 +77,25 @@ def get_cart():
         product = products_map.get(pid)
         if not product:
             continue
-        promo = promos.get(pid)
-        effective_price = promo["sale_price"] if promo and promo["sale_price"] else float(product["price"])
+        sale_price = product.get("sale_price")
+        effective_price = float(sale_price) if sale_price is not None else float(product["price"])
         line_total = effective_price * qty
         subtotal += line_total
         item = {
-            **product,
+            "id": product["id"],
+            "name": product["name"],
+            "price": product["price"],
+            "category": product["category"],
+            "stock": product["stock"],
+            "reorder_level": product["reorder_level"],
             "cart_quantity": qty,
             "line_total": round(line_total, 2),
             "in_stock": product["stock"] >= qty,
         }
-        if promo:
-            item["sale_price"] = promo["sale_price"]
-            item["badge_text"] = promo["badge_text"]
-            item["discount_pct"] = promo["discount_pct"]
+        if product.get("badge_text") is not None or product.get("discount_pct") is not None:
+            item["sale_price"] = sale_price
+            item["badge_text"] = product.get("badge_text")
+            item["discount_pct"] = product.get("discount_pct")
         if loyalty_active:
             pts = int(effective_price) * qty
             item["loyalty_points_earned"] = pts
@@ -101,7 +113,7 @@ def get_cart():
         # Include loyalty tier for discount hints
         if table_exists("loyalty_members"):
             try:
-                with pool.connection() as conn:
+                with read_connection() as conn:
                     with conn.cursor() as cur:
                         cur.execute(
                             f"""
@@ -126,13 +138,14 @@ def add_to_cart(item: CartItem):
     if item.quantity < 1:
         raise HTTPException(status_code=400, detail="Quantity must be at least 1")
 
-    with pool.connection() as conn:
+    with read_connection() as conn:
         with conn.cursor() as cur:
             cur.execute(
                 f"""
-                SELECT p.id, p.name, COALESCE(i.quantity, 0) AS stock
+                WITH {stock_cte(DB_SCHEMA)}
+                SELECT p.id, p.name, COALESCE(st.stock, 0) AS stock
                 FROM {DB_SCHEMA}.products p
-                LEFT JOIN {DB_SCHEMA}.inventory i ON i.product_id = p.id
+                LEFT JOIN stock st ON st.product_id = p.id
                 WHERE p.id = %s
                 """,
                 (item.product_id,),

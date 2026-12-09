@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { ApiError, api } from './api';
 
 interface CacheEntry<T = unknown> {
@@ -17,19 +17,24 @@ interface FetchState<T> {
 const STALE_MS = 5_000;
 const responseCache = new Map<string, CacheEntry>();
 const inflight = new Map<string, Promise<unknown>>();
+let cacheEpoch = 0;
 
 function fetchAndCache<T>(path: string): Promise<T> {
   const existing = inflight.get(path) as Promise<T> | undefined;
   if (existing) return existing;
 
+  const startEpoch = cacheEpoch;
   const promise = api<T>(path).then(
     (data) => {
-      responseCache.set(path, { data, fetchedAt: Date.now() });
-      inflight.delete(path);
+      if (inflight.get(path) === promise) inflight.delete(path);
+      // Do not repopulate the cache if a mutation invalidated it while this request was in flight.
+      if (cacheEpoch === startEpoch) {
+        responseCache.set(path, { data, fetchedAt: Date.now() });
+      }
       return data;
     },
     (err) => {
-      inflight.delete(path);
+      if (inflight.get(path) === promise) inflight.delete(path);
       throw err;
     },
   );
@@ -44,24 +49,30 @@ export function prefetch(path: string): void {
   void fetchAndCache(path).catch(() => undefined);
 }
 
-/** Drop cached entries matching `prefix` (or everything when omitted) after a mutation. */
+/** Drop cached and in-flight entries matching `prefix` (or everything when omitted) after a mutation. */
 export function invalidateFetchCache(prefix?: string): void {
+  cacheEpoch += 1;
   if (!prefix) {
     responseCache.clear();
+    inflight.clear();
     return;
   }
   for (const key of responseCache.keys()) {
     if (key.startsWith(prefix)) responseCache.delete(key);
+  }
+  for (const key of inflight.keys()) {
+    if (key.startsWith(prefix)) inflight.delete(key);
   }
 }
 
 /**
  * Fetch JSON for a component with stale-while-revalidate caching and request deduplication.
  * Cached responses render immediately on navigation (no skeleton flash) and silently
- * revalidate in the background; `reload()` always forces a fresh network fetch.
+ * revalidate in the background; `reload()` forces a fresh network fetch for that call only.
  */
 export function useFetch<T>(path: string) {
   const [version, setVersion] = useState(0);
+  const forceVersionRef = useRef<number | null>(null);
   const key = `${path}#${version}`;
   const cachedEntry = responseCache.get(path) as CacheEntry<T> | undefined;
 
@@ -73,7 +84,8 @@ export function useFetch<T>(path: string) {
 
   useEffect(() => {
     let cancelled = false;
-    const force = version > 0;
+    const force = forceVersionRef.current === version;
+    if (force) forceVersionRef.current = null;
     const entry = responseCache.get(path) as CacheEntry<T> | undefined;
 
     if (entry && !force) {
@@ -100,7 +112,7 @@ export function useFetch<T>(path: string) {
     return () => {
       cancelled = true;
     };
-  }, [path, key, version]);
+  }, [path, key]);
 
   const current = state.path === path;
   const data = current ? state.data : cachedEntry?.data ?? null;
@@ -110,8 +122,14 @@ export function useFetch<T>(path: string) {
     errorStatus: current ? state.status : null,
     loading: data === null && state.key !== key,
     reload: () => {
+      cacheEpoch += 1;
       responseCache.delete(path);
-      setVersion((v) => v + 1);
+      inflight.delete(path);
+      setVersion((v) => {
+        const next = v + 1;
+        forceVersionRef.current = next;
+        return next;
+      });
     },
   };
 }

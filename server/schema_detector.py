@@ -2,25 +2,28 @@ import time
 import threading
 import logging
 from contextlib import nullcontext
-from server.db import pool, DB_SCHEMA, IS_PGLITE
+from server.db import DB_SCHEMA, IS_PGLITE, read_connection
 
 logger = logging.getLogger(__name__)
 
 _cache: dict[str, set[str]] = {}
 _cache_ts: float = 0
+_cache_gen: int = 0
 _refreshing = False
 _refresh_lock = threading.Lock()
-CACHE_TTL = 300
+CACHE_TTL = 30
 
 
 def _refresh_cache(connection=None):
     global _cache, _cache_ts
+    with _refresh_lock:
+        start_gen = _cache_gen
     # PGlite has a one-connection pool, so reuse the caller's transaction rather
     # than waiting for a second slot. PostgreSQL and Lakebase keep a separate
     # connection so a failed lookup cannot abort the caller's transaction.
     if not IS_PGLITE:
         connection = None
-    with (nullcontext(connection) if connection is not None else pool.connection()) as conn:
+    with (nullcontext(connection) if connection is not None else read_connection()) as conn:
         with conn.cursor() as cur:
             cur.execute(
                 "SELECT table_name, column_name "
@@ -32,6 +35,9 @@ def _refresh_cache(connection=None):
             tables: dict[str, set[str]] = {}
             for table_name, column_name in cur.fetchall():
                 tables.setdefault(table_name, set()).add(column_name)
+    with _refresh_lock:
+        # Discard stale snapshots if invalidate_cache() ran while this query was in flight.
+        if _cache_gen == start_gen:
             _cache = tables
             _cache_ts = time.monotonic()
 
@@ -64,16 +70,26 @@ def get_schema(connection=None) -> dict[str, set[str]]:
             except Exception as e:
                 logger.warning(f"Schema detection failed: {e}")
         else:
+            start_thread = False
             with _refresh_lock:
                 if not _refreshing:
                     _refreshing = True
+                    start_thread = True
+            if start_thread:
+                try:
                     threading.Thread(target=_refresh_in_background, daemon=True).start()
+                except Exception as e:
+                    with _refresh_lock:
+                        _refreshing = False
+                    logger.warning(f"Could not start schema refresh thread: {e}")
     return _cache
 
 
 def invalidate_cache():
-    global _cache_ts
-    _cache_ts = 0
+    global _cache_ts, _cache_gen
+    with _refresh_lock:
+        _cache_gen += 1
+        _cache_ts = 0
 
 
 def table_exists(table: str, connection=None) -> bool:
@@ -89,9 +105,17 @@ def column_exists(table: str, column: str, connection=None) -> bool:
 # them is treated as unavailable so reads and inserts cannot fail on a mismatch.
 REVIEW_COLUMNS = ("product_id", "customer_id", "rating", "title", "comment", "review_date")
 
+# Columns required on an optional promotions table.
+PROMO_COLUMNS = ("product_id", "badge_text", "discount_pct", "sale_price", "is_active")
+
 
 def reviews_available() -> bool:
     return table_exists("reviews") and all(column_exists("reviews", c) for c in REVIEW_COLUMNS)
+
+
+def _has_promo_columns(table: str, schema: dict[str, set[str]]) -> bool:
+    cols = schema.get(table)
+    return cols is not None and all(c in cols for c in PROMO_COLUMNS)
 
 
 def get_features() -> dict:
@@ -111,17 +135,19 @@ def get_features() -> dict:
 
 
 def get_promotions_table(connection=None) -> str | None:
-    """Return the actual promotions table name.
+    """Return the actual promotions table name when it exposes the expected columns.
 
     Prefers the canonical names (`promotions_synced_prod`, then `promotions`),
     but falls back to any table whose name contains "promotions" so the
     storefront still works if the synced table was named slightly differently.
     """
-    if table_exists("promotions_synced_prod", connection):
-        return "promotions_synced_prod"
-    if table_exists("promotions", connection):
-        return "promotions"
-    matches = sorted(t for t in get_schema(connection) if "promotions" in t.lower())
+    schema = get_schema(connection)
+    for name in ("promotions_synced_prod", "promotions"):
+        if _has_promo_columns(name, schema):
+            return name
+    matches = sorted(
+        t for t in schema if "promotions" in t.lower() and _has_promo_columns(t, schema)
+    )
     return matches[0] if matches else None
 
 

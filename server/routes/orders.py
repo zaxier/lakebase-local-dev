@@ -1,6 +1,6 @@
 import logging
 from fastapi import APIRouter, HTTPException
-from server.db import pool, DB_SCHEMA
+from server.db import DB_SCHEMA, pool, read_connection
 from server.schema_detector import table_exists, column_exists, invalidate_cache
 from server.routes.cart import _carts, DEMO_CUSTOMER_ID
 
@@ -26,7 +26,7 @@ def get_orders():
     has_priority = column_exists("orders", "priority")
 
     try:
-        with pool.connection() as conn:
+        with read_connection() as conn:
             with conn.cursor() as cur:
                 priority_select = ", o.priority" if has_priority else ""
 
@@ -59,7 +59,7 @@ def get_order_detail(order_id: int):
     _guard_orders()
 
     try:
-        with pool.connection() as conn:
+        with read_connection() as conn:
             with conn.cursor() as cur:
                 priority_select = ", o.priority" if column_exists("orders", "priority", conn) else ""
 
@@ -109,21 +109,15 @@ def get_order_detail(order_id: int):
 
 @router.post("/checkout")
 def checkout():
-    """Place an order from the current cart contents."""
+    """Place orders for all items in the demo customer's cart."""
     _guard_orders()
-
-    if not table_exists("order_items"):
-        raise HTTPException(
-            status_code=503,
-            detail="Checkout is temporarily unavailable. The order items table is missing.",
-        )
 
     cart = _carts.get(DEMO_CUSTOMER_ID, {})
     if not cart:
         raise HTTPException(status_code=400, detail="Cart is empty")
 
     loyalty_active = column_exists("customers", "loyalty_points")
-    product_ids = list(cart.keys())
+    product_ids = sorted(cart.keys())
 
     try:
         with pool.connection() as conn:
@@ -132,23 +126,39 @@ def checkout():
                     placeholders = ",".join(["%s"] * len(product_ids))
                     cur.execute(
                         f"""
-                        SELECT p.id, p.name, p.price, COALESCE(i.quantity, 0) AS stock
-                        FROM {DB_SCHEMA}.products p
-                        LEFT JOIN {DB_SCHEMA}.inventory i ON i.product_id = p.id
-                        WHERE p.id IN ({placeholders})
+                        SELECT id, name, price
+                        FROM {DB_SCHEMA}.products
+                        WHERE id IN ({placeholders})
                         """,
                         product_ids,
                     )
-                    products = {r[0]: {"name": r[1], "price": r[2], "stock": r[3]} for r in cur.fetchall()}
+                    products = {r[0]: {"name": r[1], "price": r[2]} for r in cur.fetchall()}
+
+                    # Lock inventory rows in deterministic order to prevent concurrent oversell
+                    # and support products stocked across multiple warehouses.
+                    cur.execute(
+                        f"""
+                        SELECT id, product_id, quantity
+                        FROM {DB_SCHEMA}.inventory
+                        WHERE product_id IN ({placeholders})
+                        ORDER BY product_id, id
+                        FOR UPDATE
+                        """,
+                        product_ids,
+                    )
+                    inv_by_product: dict[int, list[tuple[int, int]]] = {}
+                    for inv_id, pid, qty_avail in cur.fetchall():
+                        inv_by_product.setdefault(pid, []).append((inv_id, qty_avail))
 
                     for pid, qty in cart.items():
                         p = products.get(pid)
                         if not p:
                             raise HTTPException(status_code=400, detail=f"Product {pid} not found")
-                        if p["stock"] < qty:
+                        available = sum(q for _, q in inv_by_product.get(pid, []))
+                        if available < qty:
                             raise HTTPException(
                                 status_code=400,
-                                detail=f"Not enough stock for {p['name']} (requested {qty}, available {p['stock']})",
+                                detail=f"Not enough stock for {p['name']} (requested {qty}, available {available})",
                             )
 
                     order_ids = []
@@ -177,14 +187,32 @@ def checkout():
                             (order_id, pid, qty, float(p["price"]), round(total, 2)),
                         )
 
-                        cur.execute(
-                            f"""
-                            UPDATE {DB_SCHEMA}.inventory
-                            SET quantity = quantity - %s
-                            WHERE product_id = %s AND quantity >= %s
-                            """,
-                            (qty, pid, qty),
-                        )
+                        remaining = qty
+                        for inv_id, avail in inv_by_product.get(pid, []):
+                            if remaining <= 0:
+                                break
+                            deduct = min(avail, remaining)
+                            if deduct <= 0:
+                                continue
+                            cur.execute(
+                                f"""
+                                UPDATE {DB_SCHEMA}.inventory
+                                SET quantity = quantity - %s
+                                WHERE id = %s AND quantity >= %s
+                                """,
+                                (deduct, inv_id, deduct),
+                            )
+                            if cur.rowcount != 1:
+                                raise HTTPException(
+                                    status_code=409,
+                                    detail=f"Not enough stock for {p['name']}; please try again.",
+                                )
+                            remaining -= deduct
+                        if remaining > 0:
+                            raise HTTPException(
+                                status_code=409,
+                                detail=f"Not enough stock for {p['name']}; please try again.",
+                            )
 
                         total_points_earned += int(p["price"]) * qty
 

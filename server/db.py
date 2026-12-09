@@ -1,5 +1,6 @@
 import os
 import logging
+from contextlib import contextmanager
 import psycopg
 from psycopg_pool import ConnectionPool
 from server.config import get_workspace_client
@@ -71,12 +72,32 @@ class OAuthConnection(psycopg.Connection):
 pool = ConnectionPool(
     conninfo=f"dbname={database} user={username} host={host} port={port} sslmode={sslmode} connect_timeout=15",
     connection_class=OAuthConnection,
-    kwargs={"autocommit": True, "prepare_threshold": None},
+    kwargs={"prepare_threshold": None},
     min_size=1 if IS_PGLITE else 2,
     max_size=1 if IS_PGLITE else 10,
     max_lifetime=2700,
     open=False,
 )
+
+
+@contextmanager
+def read_connection():
+    """Borrow a pooled connection in autocommit mode for read-only queries.
+
+    Switching autocommit client-side while idle avoids the implicit BEGIN and
+    ROLLBACK round-trips psycopg adds to plain SELECTs while keeping
+    pool.connection() transactional for callers that expect rollback.
+    """
+    with pool.connection() as conn:
+        if IS_PGLITE:
+            yield conn
+            return
+        prev = conn.autocommit
+        conn.set_autocommit(True)
+        try:
+            yield conn
+        finally:
+            conn.set_autocommit(prev)
 
 
 def get_branch_connection(branch_id: str) -> psycopg.Connection:

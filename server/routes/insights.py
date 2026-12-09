@@ -7,8 +7,9 @@ optional and only contribute ratings when the reviews table exists.
 
 from fastapi import APIRouter
 
-from server.db import pool, DB_SCHEMA
+from server.db import DB_SCHEMA, read_connection
 from server.schema_detector import reviews_available, table_exists
+from server.sql_helpers import ratings_cte as build_ratings_cte, stock_cte as build_stock_cte
 
 router = APIRouter()
 
@@ -21,14 +22,7 @@ def get_insights():
 
     reviews_active = reviews_available()
     if reviews_active:
-        ratings_cte = f""",
-            ratings AS (
-                SELECT product_id,
-                       ROUND(AVG(rating)::numeric, 1) AS avg_rating,
-                       COUNT(*)::int AS review_count
-                FROM {DB_SCHEMA}.reviews
-                GROUP BY product_id
-            )"""
+        ratings_cte = f",\n        {build_ratings_cte(DB_SCHEMA)}"
         ratings_join = "LEFT JOIN ratings rt ON rt.product_id = p.id"
         avg_rating = "COALESCE(rt.avg_rating, 0)"
         review_count = "COALESCE(rt.review_count, 0)"
@@ -53,13 +47,7 @@ def get_insights():
             WHERE o.status <> 'cancelled'
             GROUP BY oi.product_id
         ),
-        stock AS (
-            SELECT product_id,
-                   SUM(quantity)::int AS stock_on_hand,
-                   SUM(reorder_level)::int AS reorder_level
-            FROM {DB_SCHEMA}.inventory
-            GROUP BY product_id
-        ){ratings_cte}
+        {build_stock_cte(DB_SCHEMA)}{ratings_cte}
         SELECT p.id AS product_id,
                p.name,
                p.category,
@@ -72,11 +60,11 @@ def get_insights():
                ROW_NUMBER() OVER (
                    ORDER BY COALESCE(s.units_sold, 0) DESC, COALESCE(s.revenue, 0) DESC, p.id
                )::int AS sales_rank,
-               COALESCE(st.stock_on_hand, 0) AS stock_on_hand,
+               COALESCE(st.stock, 0) AS stock_on_hand,
                COALESCE(st.reorder_level, 0) AS reorder_level,
                CASE
-                   WHEN COALESCE(st.stock_on_hand, 0) <= 0 THEN 'out'
-                   WHEN COALESCE(st.stock_on_hand, 0) <= COALESCE(st.reorder_level, 0) THEN 'low'
+                   WHEN COALESCE(st.stock, 0) <= 0 THEN 'out'
+                   WHEN COALESCE(st.stock, 0) <= COALESCE(st.reorder_level, 0) THEN 'low'
                    ELSE 'ok'
                END AS stock_status,
                {avg_rating} AS avg_rating,
@@ -89,7 +77,7 @@ def get_insights():
         ORDER BY sales_rank
     """
 
-    with pool.connection() as conn:
+    with read_connection() as conn:
         with conn.cursor() as cur:
             cur.execute(query)
             cols = [d.name for d in cur.description]
