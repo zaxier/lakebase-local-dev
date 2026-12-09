@@ -1,4 +1,5 @@
 import time
+import threading
 import logging
 from contextlib import nullcontext
 from server.db import pool, DB_SCHEMA, IS_PGLITE
@@ -7,7 +8,9 @@ logger = logging.getLogger(__name__)
 
 _cache: dict[str, set[str]] = {}
 _cache_ts: float = 0
-CACHE_TTL = 30
+_refreshing = False
+_refresh_lock = threading.Lock()
+CACHE_TTL = 300
 
 
 def _refresh_cache(connection=None):
@@ -33,8 +36,20 @@ def _refresh_cache(connection=None):
             _cache_ts = time.monotonic()
 
 
+def _refresh_in_background():
+    global _refreshing
+    try:
+        _refresh_cache(None)
+    except Exception as e:
+        logger.warning(f"Background schema refresh failed: {e}")
+    finally:
+        with _refresh_lock:
+            _refreshing = False
+
+
 def get_schema(connection=None) -> dict[str, set[str]]:
-    if CACHE_TTL <= 0 or not _cache_ts or time.monotonic() - _cache_ts >= CACHE_TTL:
+    global _refreshing
+    if CACHE_TTL <= 0 or not _cache_ts:
         try:
             _refresh_cache(connection)
         except Exception as e:
@@ -42,6 +57,17 @@ def get_schema(connection=None) -> dict[str, set[str]]:
             if _cache:
                 return _cache
             raise
+    elif time.monotonic() - _cache_ts >= CACHE_TTL:
+        if IS_PGLITE:
+            try:
+                _refresh_cache(connection)
+            except Exception as e:
+                logger.warning(f"Schema detection failed: {e}")
+        else:
+            with _refresh_lock:
+                if not _refreshing:
+                    _refreshing = True
+                    threading.Thread(target=_refresh_in_background, daemon=True).start()
     return _cache
 
 

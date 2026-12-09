@@ -17,7 +17,7 @@ import { StockBadge, ProductArt, PromoBadge, PriceDisplay, Stars } from '@/compo
 import { postReview, type Product, type ProductDetail, type Review } from '@/lib/api';
 import { formatDate } from '@/lib/format';
 import { useApp } from '@/lib/store';
-import { useFetch } from '@/lib/useFetch';
+import { invalidateFetchCache, useFetch } from '@/lib/useFetch';
 
 export function ProductPage() {
   const { id = '' } = useParams();
@@ -156,6 +156,8 @@ function ReviewForm({ productId, onPosted }: { productId: number; onPosted: () =
       toast.success('Thanks for your review!');
       setTitle('');
       setComment('');
+      invalidateFetchCache('/api/shop/');
+      invalidateFetchCache('/api/insights');
       onPosted();
     } catch (e) {
       // 422 lists field problems; 404 and 503 arrive as a plain `detail` string.

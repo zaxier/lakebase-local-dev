@@ -8,6 +8,7 @@ import { ProductArt, PromoBadge } from '@/components/product';
 import { ApiError, checkoutApi } from '@/lib/api';
 import { effectivePrice, money } from '@/lib/format';
 import { useApp } from '@/lib/store';
+import { invalidateFetchCache } from '@/lib/useFetch';
 
 const UNAVAILABLE_HINT =
   'Checkout is temporarily unavailable while the orders system is being recovered. Your cart is safe.';
@@ -28,6 +29,9 @@ export function CartPage() {
           ? `${result.message} You earned ${result.points_earned} loyalty points.`
           : result.message,
       );
+      invalidateFetchCache('/api/orders');
+      invalidateFetchCache('/api/shop/');
+      invalidateFetchCache('/api/insights');
       await refreshCart();
       if (features.loyalty_active) await refreshAccount();
       navigate('/orders');

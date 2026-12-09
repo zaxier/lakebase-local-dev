@@ -71,7 +71,8 @@ class OAuthConnection(psycopg.Connection):
 pool = ConnectionPool(
     conninfo=f"dbname={database} user={username} host={host} port={port} sslmode={sslmode} connect_timeout=15",
     connection_class=OAuthConnection,
-    min_size=1,
+    kwargs={"autocommit": True, "prepare_threshold": None},
+    min_size=1 if IS_PGLITE else 2,
     max_size=1 if IS_PGLITE else 10,
     max_lifetime=2700,
     open=False,

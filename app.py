@@ -1,8 +1,9 @@
 import logging
 import os
+import time
 import traceback
 from contextlib import asynccontextmanager
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Request
 from fastapi.staticfiles import StaticFiles
 from fastapi.responses import FileResponse
 from server.runtime import get_runtime_info
@@ -28,6 +29,15 @@ async def lifespan(app):
 
 
 app = FastAPI(title="DataCart Storefront", lifespan=lifespan)
+
+
+@app.middleware("http")
+async def add_server_timing(request: Request, call_next):
+    start = time.perf_counter()
+    response = await call_next(request)
+    dur_ms = (time.perf_counter() - start) * 1000.0
+    response.headers["Server-Timing"] = f"app;dur={dur_ms:.1f}"
+    return response
 
 from server.routes import shop, cart, orders, account, supplier, insights  # noqa: E402
 

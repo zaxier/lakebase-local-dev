@@ -25,40 +25,6 @@ class ReviewIn(BaseModel):
     comment: str = Field(min_length=1, max_length=2000)
 
 
-def _get_active_promos(cur) -> dict[int, dict]:
-    """Fetch active promotions keyed by product_id. Returns empty dict if table missing."""
-    promo_table = get_promotions_table(cur.connection)
-    if not promo_table:
-        return {}
-    try:
-        # Savepoint so a failed promo read cannot abort the caller's transaction.
-        with cur.connection.transaction():
-            cur.execute(
-                f"""
-                SELECT product_id, badge_text, discount_pct, sale_price, promo_type
-                FROM {DB_SCHEMA}.{promo_table}
-                WHERE is_active = true
-                """
-            )
-            rows = cur.fetchall()
-    except Exception:
-        return {}
-    return {
-        r[0]: {"badge_text": r[1], "discount_pct": float(r[2]), "sale_price": float(r[3]) if r[3] else None, "promo_type": r[4]}
-        for r in rows
-    }
-
-
-def _apply_promos(products: list[dict], promos: dict[int, dict]):
-    """Merge promo data into product dicts."""
-    for p in products:
-        promo = promos.get(p["id"])
-        if promo:
-            p["badge_text"] = promo["badge_text"]
-            p["discount_pct"] = promo["discount_pct"]
-            p["sale_price"] = promo["sale_price"]
-
-
 @router.get("/products")
 def list_products(
     category: str = Query("", description="Filter by category"),
@@ -66,164 +32,206 @@ def list_products(
     limit: int = Query(50, ge=1, le=200),
     offset: int = Query(0, ge=0),
 ):
-    """Browse the product catalog with optional category/search filters."""
+    """Browse the product catalog with optional category/search filters in one round-trip."""
     reviews_active = reviews_available()
     loyalty_active = column_exists("customers", "loyalty_points")
+    description_active = column_exists("products", "description")
+    promo_table = get_promotions_table()
+
+    conditions = []
+    params: list = []
+    if category:
+        conditions.append("p.category = %s")
+        params.append(category)
+    if search:
+        conditions.append("p.name ILIKE %s")
+        params.append(f"%{search}%")
+
+    where = ("WHERE " + " AND ".join(conditions)) if conditions else ""
+
+    description_select = ", p.description" if description_active else ""
+    loyalty_select = ", FLOOR(p.price)::INT AS loyalty_points_earned" if loyalty_active else ""
+
+    if reviews_active:
+        ratings_cte = f""",
+            ratings AS (
+                SELECT product_id,
+                       ROUND(AVG(rating)::numeric, 1)::float8 AS avg_rating,
+                       COUNT(*)::int AS review_count
+                FROM {DB_SCHEMA}.reviews
+                GROUP BY product_id
+            )"""
+        ratings_join = "LEFT JOIN ratings rt ON rt.product_id = p.id"
+        review_select = ", COALESCE(rt.avg_rating, 0) AS avg_rating, COALESCE(rt.review_count, 0) AS review_count"
+    else:
+        ratings_cte = ""
+        ratings_join = ""
+        review_select = ", 0 AS avg_rating, 0 AS review_count"
+
+    if promo_table:
+        promos_cte = f""",
+            promos AS (
+                SELECT DISTINCT ON (product_id)
+                       product_id, badge_text, discount_pct::float8 AS discount_pct,
+                       sale_price::float8 AS sale_price
+                FROM {DB_SCHEMA}.{promo_table}
+                WHERE is_active = true
+                ORDER BY product_id, discount_pct DESC
+            )"""
+        promos_join = "LEFT JOIN promos pr ON pr.product_id = p.id"
+        promo_select = ", pr.badge_text, pr.discount_pct, pr.sale_price"
+    else:
+        promos_cte = ""
+        promos_join = ""
+        promo_select = ""
+
+    query = f"""
+        WITH stock AS (
+            SELECT product_id,
+                   SUM(quantity)::int AS stock,
+                   MIN(reorder_level)::int AS reorder_level
+            FROM {DB_SCHEMA}.inventory
+            GROUP BY product_id
+        ){ratings_cte}{promos_cte},
+        filtered AS (
+            SELECT p.id, p.name, p.price::float8 AS price, p.category,
+                   COALESCE(st.stock, 0) AS stock,
+                   st.reorder_level
+                   {description_select}
+                   {review_select}
+                   {loyalty_select}
+                   {promo_select}
+            FROM {DB_SCHEMA}.products p
+            LEFT JOIN stock st ON st.product_id = p.id
+            {ratings_join}
+            {promos_join}
+            {where}
+        )
+        SELECT json_build_object(
+            'products', COALESCE(
+                (SELECT json_agg(t) FROM (SELECT * FROM filtered ORDER BY id LIMIT %s OFFSET %s) t),
+                '[]'::json
+            ),
+            'categories', COALESCE(
+                (SELECT json_agg(c.category ORDER BY c.category)
+                 FROM (SELECT DISTINCT category FROM {DB_SCHEMA}.products) c),
+                '[]'::json
+            ),
+            'total', (SELECT COUNT(*)::int FROM filtered)
+        )
+    """
 
     with pool.connection() as conn:
         with conn.cursor() as cur:
-            conditions = []
-            params: list = []
+            cur.execute(query, params + [limit, offset])
+            payload = cur.fetchone()[0]
 
-            if category:
-                conditions.append("p.category = %s")
-                params.append(category)
-            if search:
-                conditions.append("p.name ILIKE %s")
-                params.append(f"%{search}%")
-
-            where = ("WHERE " + " AND ".join(conditions)) if conditions else ""
-
-            review_select = ""
-            review_join = ""
-            if reviews_active:
-                review_select = ", COALESCE(ROUND(AVG(r.rating)::numeric, 1), 0) AS avg_rating, COUNT(r.id) AS review_count"
-                review_join = f"LEFT JOIN {DB_SCHEMA}.reviews r ON r.product_id = p.id"
-
-            loyalty_select = ""
-            if loyalty_active:
-                loyalty_select = ", FLOOR(p.price)::INT AS loyalty_points_earned"
-
-            description_select = ", p.description" if column_exists("products", "description", conn) else ""
-
-            cur.execute(
-                f"""
-                SELECT p.id, p.name, p.price, p.category,
-                       COALESCE(i.quantity, 0) AS stock,
-                       i.reorder_level
-                       {description_select}
-                       {review_select}
-                       {loyalty_select}
-                FROM {DB_SCHEMA}.products p
-                LEFT JOIN {DB_SCHEMA}.inventory i ON i.product_id = p.id
-                {review_join}
-                {where}
-                GROUP BY p.id, p.name, p.price, p.category, i.quantity, i.reorder_level
-                ORDER BY p.id
-                LIMIT %s OFFSET %s
-                """,
-                params + [limit, offset],
-            )
-            rows = cur.fetchall()
-            cols = [d.name for d in cur.description]
-
-            cur.execute(
-                f"SELECT DISTINCT category FROM {DB_SCHEMA}.products ORDER BY category"
-            )
-            categories = [r[0] for r in cur.fetchall()]
-
-            # The total follows the same filters as the list, so the header count matches the grid.
-            cur.execute(f"SELECT count(*) FROM {DB_SCHEMA}.products p {where}", params)
-            total = cur.fetchone()[0]
-
-            promos = _get_active_promos(cur)
-
-    products = [dict(zip(cols, r)) for r in rows]
-    if not reviews_active:
-        for p in products:
-            p["avg_rating"] = 0
-            p["review_count"] = 0
-
-    _apply_promos(products, promos)
-
-    return {
-        "products": products,
-        "categories": categories,
-        "total": total,
-    }
+    return payload
 
 
 @router.get("/products/{product_id}")
 def get_product(product_id: int):
-    """Get full product detail with reviews and stock info."""
+    """Get full product detail with reviews, rating summary, and promo in one round-trip."""
     reviews_active = reviews_available()
     loyalty_active = column_exists("customers", "loyalty_points")
+    description_active = column_exists("products", "description")
+    promo_table = get_promotions_table()
+
+    loyalty_select = ", FLOOR(p.price)::INT AS loyalty_points_earned" if loyalty_active else ""
+    description_select = ", p.description" if description_active else ""
+
+    if promo_table:
+        promo_cte = f""",
+            promo AS (
+                SELECT product_id, badge_text, discount_pct::float8 AS discount_pct,
+                       sale_price::float8 AS sale_price
+                FROM {DB_SCHEMA}.{promo_table}
+                WHERE is_active = true AND product_id = %s
+                ORDER BY discount_pct DESC
+                LIMIT 1
+            )"""
+        promo_join = "LEFT JOIN promo pr ON pr.product_id = p.id"
+        promo_select = ", pr.badge_text, pr.discount_pct, pr.sale_price"
+        promo_params = [product_id]
+    else:
+        promo_cte = ""
+        promo_join = ""
+        promo_select = ""
+        promo_params = []
+
+    if reviews_active:
+        reviews_cte = f""",
+            agg AS (
+                SELECT COALESCE(ROUND(AVG(rating)::numeric, 1)::float8, 0) AS avg_rating,
+                       COUNT(*)::int AS review_count
+                FROM {DB_SCHEMA}.reviews
+                WHERE product_id = %s
+            ),
+            revs AS (
+                SELECT r.id, r.rating, r.title, r.comment,
+                       r.review_date::text AS review_date,
+                       c.name AS reviewer
+                FROM {DB_SCHEMA}.reviews r
+                JOIN {DB_SCHEMA}.customers c ON c.id = r.customer_id
+                WHERE r.product_id = %s
+                ORDER BY r.review_date DESC, r.id DESC
+                LIMIT 20
+            )"""
+        agg_join = "CROSS JOIN agg"
+        agg_select = ", agg.avg_rating, agg.review_count"
+        reviews_json = """COALESCE(
+                (SELECT json_agg(json_build_object(
+                    'id', r.id,
+                    'rating', r.rating,
+                    'title', r.title,
+                    'comment', r.comment,
+                    'review_date', r.review_date,
+                    'reviewer', r.reviewer
+                )) FROM revs r),
+                '[]'::json
+            )"""
+        review_params = [product_id, product_id]
+    else:
+        reviews_cte = ""
+        agg_join = ""
+        agg_select = ", 0.0 AS avg_rating, 0 AS review_count"
+        reviews_json = "'[]'::json"
+        review_params = []
+
+    query = f"""
+        WITH prod AS (
+            SELECT p.id, p.name, p.price::float8 AS price, p.category,
+                   COALESCE(i.quantity, 0) AS stock,
+                   i.warehouse, i.reorder_level
+                   {description_select}
+                   {loyalty_select}
+            FROM {DB_SCHEMA}.products p
+            LEFT JOIN {DB_SCHEMA}.inventory i ON i.product_id = p.id
+            WHERE p.id = %s
+        ){promo_cte}{reviews_cte}
+        SELECT json_build_object(
+            'product', (
+                SELECT row_to_json(prod_full)
+                FROM (
+                    SELECT p.* {agg_select} {promo_select}
+                    FROM prod p
+                    {agg_join}
+                    {promo_join}
+                ) prod_full
+            ),
+            'reviews', {reviews_json}
+        )
+    """
 
     with pool.connection() as conn:
         with conn.cursor() as cur:
-            loyalty_select = ", FLOOR(p.price)::INT AS loyalty_points_earned" if loyalty_active else ""
-            description_select = ", p.description" if column_exists("products", "description", conn) else ""
+            cur.execute(query, [product_id] + promo_params + review_params)
+            payload = cur.fetchone()[0]
 
-            cur.execute(
-                f"""
-                SELECT p.id, p.name, p.price, p.category,
-                       COALESCE(i.quantity, 0) AS stock,
-                       i.warehouse, i.reorder_level
-                       {description_select}
-                       {loyalty_select}
-                FROM {DB_SCHEMA}.products p
-                LEFT JOIN {DB_SCHEMA}.inventory i ON i.product_id = p.id
-                WHERE p.id = %s
-                """,
-                (product_id,),
-            )
-            row = cur.fetchone()
-            if not row:
-                raise HTTPException(status_code=404, detail="Product not found")
+    if not payload or payload.get("product") is None:
+        raise HTTPException(status_code=404, detail="Product not found")
 
-            cols = [d.name for d in cur.description]
-            product = dict(zip(cols, row))
-
-            reviews = []
-            avg_rating = 0.0
-            review_count = 0
-
-            if reviews_active:
-                cur.execute(
-                    f"""
-                    SELECT r.id, r.rating, r.title, r.comment, r.review_date, c.name AS reviewer
-                    FROM {DB_SCHEMA}.reviews r
-                    JOIN {DB_SCHEMA}.customers c ON c.id = r.customer_id
-                    WHERE r.product_id = %s
-                    ORDER BY r.review_date DESC, r.id DESC LIMIT 20
-                    """,
-                    (product_id,),
-                )
-                reviews = [
-                    {
-                        "id": r[0],
-                        "rating": r[1],
-                        "title": r[2],
-                        "comment": r[3],
-                        "review_date": str(r[4]) if r[4] else None,
-                        "reviewer": r[5],
-                    }
-                    for r in cur.fetchall()
-                ]
-
-                cur.execute(
-                    f"""
-                    SELECT COALESCE(ROUND(AVG(rating)::numeric, 1), 0), COUNT(*)
-                    FROM {DB_SCHEMA}.reviews WHERE product_id = %s
-                    """,
-                    (product_id,),
-                )
-                agg = cur.fetchone()
-                avg_rating = float(agg[0])
-                review_count = agg[1]
-
-            product["avg_rating"] = avg_rating
-            product["review_count"] = review_count
-
-            # Apply promotion if active
-            promos = _get_active_promos(cur)
-            promo = promos.get(product_id)
-            if promo:
-                product["badge_text"] = promo["badge_text"]
-                product["discount_pct"] = promo["discount_pct"]
-                product["sale_price"] = promo["sale_price"]
-
-    return {"product": product, "reviews": reviews}
+    return payload
 
 
 @router.post("/products/{product_id}/reviews", status_code=201)
@@ -251,7 +259,6 @@ def create_review(product_id: int, review: ReviewIn):
                     (product_id, DEMO_CUSTOMER_ID, review.rating, review.title or None, review.comment),
                 )
                 review_id = cur.fetchone()[0]
-            conn.commit()
     except HTTPException:
         raise
     except pg_errors.ForeignKeyViolation:
@@ -271,11 +278,7 @@ def create_review(product_id: int, review: ReviewIn):
 
 @router.get("/featured")
 def featured_products():
-    """Get top-rated and best-selling products for the homepage.
-
-    Each optional section runs inside its own savepoint, so a failure in one section
-    rolls back only that section. The core counts at the end always run.
-    """
+    """Get top-rated, best-selling, promo deals, and store counts in one round-trip."""
     reviews_active = reviews_available()
     order_items_active = table_exists("order_items") and table_exists("orders")
     loyalty_active = column_exists("customers", "loyalty_points")
@@ -283,146 +286,151 @@ def featured_products():
 
     loyalty_select = ", FLOOR(p.price)::INT AS loyalty_points_earned" if loyalty_active else ""
 
-    with pool.connection() as conn:
-        with conn.cursor() as cur:
-            # Top rated products (needs reviews table)
-            top_rated: list[dict] = []
-            if reviews_active:
-                try:
-                    with conn.transaction():
-                        cur.execute(
-                            f"""
-                            SELECT p.id, p.name, p.price, p.category,
-                                   COALESCE(i.quantity, 0) AS stock,
-                                   i.reorder_level,
-                                   ROUND(AVG(r.rating)::numeric, 1) AS avg_rating,
-                                   COUNT(r.id) AS review_count
-                                   {loyalty_select}
-                            FROM {DB_SCHEMA}.products p
-                            LEFT JOIN {DB_SCHEMA}.inventory i ON i.product_id = p.id
-                            JOIN {DB_SCHEMA}.reviews r ON r.product_id = p.id
-                            GROUP BY p.id, p.name, p.price, p.category, i.quantity, i.reorder_level
-                            HAVING COUNT(r.id) >= 2
-                            ORDER BY avg_rating DESC, review_count DESC
-                            LIMIT 8
-                            """
-                        )
-                        rows = cur.fetchall()
-                        cols = [d.name for d in cur.description]
-                    top_rated = [dict(zip(cols, r)) for r in rows]
-                except Exception:
-                    top_rated = []
+    ctes = [
+        f"""stock AS (
+            SELECT product_id, SUM(quantity)::int AS stock, MIN(reorder_level)::int AS reorder_level
+            FROM {DB_SCHEMA}.inventory
+            GROUP BY product_id
+        )"""
+    ]
 
-            # Best sellers by units sold. Sales are pre-aggregated (cancelled orders excluded)
-            # and ratings are a separate CTE, so the joins cannot multiply units sold.
-            best_sellers: list[dict] = []
-            best_sellers_unavailable = False
-            if order_items_active:
-                ratings_cte = ""
-                ratings_join = ""
-                rating_cols = ", 0 AS avg_rating, 0 AS review_count"
-                if reviews_active:
-                    ratings_cte = f""",
-                        ratings AS (
-                            SELECT product_id,
-                                   ROUND(AVG(rating)::numeric, 1) AS avg_rating,
-                                   COUNT(*)::int AS review_count
-                            FROM {DB_SCHEMA}.reviews
-                            GROUP BY product_id
-                        )"""
-                    ratings_join = "LEFT JOIN ratings rt ON rt.product_id = p.id"
-                    rating_cols = ", COALESCE(rt.avg_rating, 0) AS avg_rating, COALESCE(rt.review_count, 0) AS review_count"
-                try:
-                    with conn.transaction():
-                        cur.execute(
-                            f"""
-                            WITH sales AS (
-                                SELECT oi.product_id, SUM(oi.quantity)::int AS units_sold
-                                FROM {DB_SCHEMA}.order_items oi
-                                JOIN {DB_SCHEMA}.orders o ON o.id = oi.order_id
-                                WHERE o.status <> 'cancelled'
-                                GROUP BY oi.product_id
-                            ),
-                            stock AS (
-                                SELECT product_id, SUM(quantity)::int AS quantity, SUM(reorder_level)::int AS reorder_level
-                                FROM {DB_SCHEMA}.inventory
-                                GROUP BY product_id
-                            ){ratings_cte}
-                            SELECT p.id, p.name, p.price, p.category,
-                                   COALESCE(st.quantity, 0) AS stock,
-                                   st.reorder_level,
-                                   s.units_sold
-                                   {rating_cols}
-                                   {loyalty_select}
-                            FROM sales s
-                            JOIN {DB_SCHEMA}.products p ON p.id = s.product_id
-                            LEFT JOIN stock st ON st.product_id = p.id
-                            {ratings_join}
-                            ORDER BY s.units_sold DESC, p.id
-                            LIMIT 8
-                            """
-                        )
-                        rows = cur.fetchall()
-                        cols = [d.name for d in cur.description]
-                    best_sellers = [dict(zip(cols, r)) for r in rows]
-                except Exception:
-                    best_sellers_unavailable = True
-            else:
-                best_sellers_unavailable = True
+    if promo_table:
+        ctes.append(
+            f"""promos AS (
+                SELECT DISTINCT ON (product_id)
+                       product_id, badge_text, discount_pct::float8 AS discount_pct,
+                       sale_price::float8 AS sale_price
+                FROM {DB_SCHEMA}.{promo_table}
+                WHERE is_active = true
+                ORDER BY product_id, discount_pct DESC
+            )"""
+        )
+        promo_join = "LEFT JOIN promos pr ON pr.product_id = p.id"
+        promo_select = ", pr.badge_text, pr.discount_pct, pr.sale_price"
+        promo_deals_sql = f"""COALESCE((
+            SELECT json_agg(t) FROM (
+                SELECT p.id, p.name, p.price::float8 AS price, p.category,
+                       COALESCE(st.stock, 0) AS stock,
+                       st.reorder_level,
+                       pr.badge_text, pr.discount_pct, pr.sale_price,
+                       0 AS avg_rating, 0 AS review_count
+                       {loyalty_select}
+                FROM promos pr
+                JOIN {DB_SCHEMA}.products p ON p.id = pr.product_id
+                LEFT JOIN stock st ON st.product_id = p.id
+                ORDER BY pr.discount_pct DESC
+                LIMIT 8
+            ) t
+        ), '[]'::json)"""
+    else:
+        promo_join = ""
+        promo_select = ""
+        promo_deals_sql = "'[]'::json"
 
-            # Spring Sale deals (needs promotions synced table)
-            promo_deals: list[dict] = []
-            if promo_table:
-                try:
-                    with conn.transaction():
-                        cur.execute(
-                            f"""
-                            SELECT p.id, p.name, p.price, p.category,
-                                   COALESCE(i.quantity, 0) AS stock,
-                                   i.reorder_level,
-                                   pr.badge_text, pr.discount_pct, pr.sale_price
-                                   {loyalty_select}
-                            FROM {DB_SCHEMA}.{promo_table} pr
-                            JOIN {DB_SCHEMA}.products p ON p.id = pr.product_id
-                            LEFT JOIN {DB_SCHEMA}.inventory i ON i.product_id = p.id
-                            WHERE pr.is_active = true
-                            ORDER BY pr.discount_pct DESC
-                            LIMIT 8
-                            """
-                        )
-                        rows = cur.fetchall()
-                        cols = [d.name for d in cur.description]
-                    promo_deals = [dict(zip(cols, r)) for r in rows]
-                    for pd in promo_deals:
-                        pd["avg_rating"] = 0
-                        pd["review_count"] = 0
-                except Exception:
-                    promo_deals = []
+    if reviews_active:
+        ctes.append(
+            f"""ratings AS (
+                SELECT product_id,
+                       ROUND(AVG(rating)::numeric, 1)::float8 AS avg_rating,
+                       COUNT(*)::int AS review_count
+                FROM {DB_SCHEMA}.reviews
+                GROUP BY product_id
+            )"""
+        )
+        ratings_join = "LEFT JOIN ratings rt ON rt.product_id = p.id"
+        rating_cols = ", COALESCE(rt.avg_rating, 0) AS avg_rating, COALESCE(rt.review_count, 0) AS review_count"
+        top_rated_sql = f"""COALESCE((
+            SELECT json_agg(t) FROM (
+                SELECT p.id, p.name, p.price::float8 AS price, p.category,
+                       COALESCE(st.stock, 0) AS stock,
+                       st.reorder_level,
+                       rt.avg_rating, rt.review_count
+                       {loyalty_select}
+                       {promo_select}
+                FROM ratings rt
+                JOIN {DB_SCHEMA}.products p ON p.id = rt.product_id
+                LEFT JOIN stock st ON st.product_id = p.id
+                {promo_join}
+                WHERE rt.review_count >= 2
+                ORDER BY rt.avg_rating DESC, rt.review_count DESC
+                LIMIT 8
+            ) t
+        ), '[]'::json)"""
+    else:
+        ratings_join = ""
+        rating_cols = ", 0 AS avg_rating, 0 AS review_count"
+        top_rated_sql = "'[]'::json"
 
-            # Fetch promos to overlay on top_rated and best_sellers
-            promos = _get_active_promos(cur)
+    if order_items_active:
+        ctes.append(
+            f"""sales AS (
+                SELECT oi.product_id, SUM(oi.quantity)::int AS units_sold
+                FROM {DB_SCHEMA}.order_items oi
+                JOIN {DB_SCHEMA}.orders o ON o.id = oi.order_id
+                WHERE o.status <> 'cancelled'
+                GROUP BY oi.product_id
+            )"""
+        )
+        best_sellers_sql = f"""COALESCE((
+            SELECT json_agg(t) FROM (
+                SELECT p.id, p.name, p.price::float8 AS price, p.category,
+                       COALESCE(st.stock, 0) AS stock,
+                       st.reorder_level,
+                       s.units_sold
+                       {rating_cols}
+                       {loyalty_select}
+                       {promo_select}
+                FROM sales s
+                JOIN {DB_SCHEMA}.products p ON p.id = s.product_id
+                LEFT JOIN stock st ON st.product_id = p.id
+                {ratings_join}
+                {promo_join}
+                ORDER BY s.units_sold DESC, p.id
+                LIMIT 8
+            ) t
+        ), '[]'::json)"""
+    else:
+        best_sellers_sql = "'[]'::json"
 
-            # Store-wide stats for the banner (core tables, always run)
-            cur.execute(f"SELECT count(*) FROM {DB_SCHEMA}.products")
-            total_products = cur.fetchone()[0]
-            cur.execute(f"SELECT count(DISTINCT category) FROM {DB_SCHEMA}.products")
-            total_categories = cur.fetchone()[0]
+    query = f"""
+        WITH {", ".join(ctes)}
+        SELECT json_build_object(
+            'top_rated', {top_rated_sql},
+            'best_sellers', {best_sellers_sql},
+            'promo_deals', {promo_deals_sql},
+            'total_products', (SELECT COUNT(*)::int FROM {DB_SCHEMA}.products),
+            'total_categories', (SELECT COUNT(DISTINCT category)::int FROM {DB_SCHEMA}.products)
+        )
+    """
 
-    # Ensure top_rated have review_count if not from query
-    for p in top_rated:
-        if "review_count" not in p:
-            p["review_count"] = 0
-
-    # Apply promo overlays to top_rated and best_sellers
-    _apply_promos(top_rated, promos)
-    _apply_promos(best_sellers, promos)
-
-    return {
-        "top_rated": top_rated,
-        "best_sellers": best_sellers,
-        "best_sellers_unavailable": best_sellers_unavailable,
-        "reviews_unavailable": not reviews_active,
-        "promo_deals": promo_deals,
-        "total_products": total_products,
-        "total_categories": total_categories,
-    }
+    try:
+        with pool.connection() as conn:
+            with conn.cursor() as cur:
+                cur.execute(query)
+                payload = cur.fetchone()[0]
+        return {
+            "top_rated": payload["top_rated"],
+            "best_sellers": payload["best_sellers"],
+            "best_sellers_unavailable": not order_items_active,
+            "reviews_unavailable": not reviews_active,
+            "promo_deals": payload["promo_deals"],
+            "total_products": payload["total_products"],
+            "total_categories": payload["total_categories"],
+        }
+    except Exception:
+        invalidate_cache()
+        with pool.connection() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    f"SELECT COUNT(*)::int, COUNT(DISTINCT category)::int FROM {DB_SCHEMA}.products"
+                )
+                total_products, total_categories = cur.fetchone()
+        return {
+            "top_rated": [],
+            "best_sellers": [],
+            "best_sellers_unavailable": True,
+            "reviews_unavailable": not reviews_active,
+            "promo_deals": [],
+            "total_products": total_products,
+            "total_categories": total_categories,
+        }

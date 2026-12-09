@@ -127,78 +127,77 @@ def checkout():
 
     try:
         with pool.connection() as conn:
-            with conn.cursor() as cur:
-                placeholders = ",".join(["%s"] * len(product_ids))
-                cur.execute(
-                    f"""
-                    SELECT p.id, p.name, p.price, COALESCE(i.quantity, 0) AS stock
-                    FROM {DB_SCHEMA}.products p
-                    LEFT JOIN {DB_SCHEMA}.inventory i ON i.product_id = p.id
-                    WHERE p.id IN ({placeholders})
-                    """,
-                    product_ids,
-                )
-                products = {r[0]: {"name": r[1], "price": r[2], "stock": r[3]} for r in cur.fetchall()}
+            with conn.transaction():
+                with conn.cursor() as cur:
+                    placeholders = ",".join(["%s"] * len(product_ids))
+                    cur.execute(
+                        f"""
+                        SELECT p.id, p.name, p.price, COALESCE(i.quantity, 0) AS stock
+                        FROM {DB_SCHEMA}.products p
+                        LEFT JOIN {DB_SCHEMA}.inventory i ON i.product_id = p.id
+                        WHERE p.id IN ({placeholders})
+                        """,
+                        product_ids,
+                    )
+                    products = {r[0]: {"name": r[1], "price": r[2], "stock": r[3]} for r in cur.fetchall()}
 
-                for pid, qty in cart.items():
-                    p = products.get(pid)
-                    if not p:
-                        raise HTTPException(status_code=400, detail=f"Product {pid} not found")
-                    if p["stock"] < qty:
-                        raise HTTPException(
-                            status_code=400,
-                            detail=f"Not enough stock for {p['name']} (requested {qty}, available {p['stock']})",
+                    for pid, qty in cart.items():
+                        p = products.get(pid)
+                        if not p:
+                            raise HTTPException(status_code=400, detail=f"Product {pid} not found")
+                        if p["stock"] < qty:
+                            raise HTTPException(
+                                status_code=400,
+                                detail=f"Not enough stock for {p['name']} (requested {qty}, available {p['stock']})",
+                            )
+
+                    order_ids = []
+                    total_points_earned = 0
+                    for pid, qty in cart.items():
+                        p = products[pid]
+                        total = float(p["price"]) * qty
+                        cur.execute(
+                            f"""
+                            INSERT INTO {DB_SCHEMA}.orders
+                                (customer_id, product_id, quantity, total, currency, status)
+                            VALUES (%s, %s, %s, %s, 'USD', 'pending')
+                            RETURNING id
+                            """,
+                            (DEMO_CUSTOMER_ID, pid, qty, round(total, 2)),
+                        )
+                        order_id = cur.fetchone()[0]
+                        order_ids.append(order_id)
+
+                        cur.execute(
+                            f"""
+                            INSERT INTO {DB_SCHEMA}.order_items
+                                (order_id, product_id, quantity, unit_price, line_total)
+                            VALUES (%s, %s, %s, %s, %s)
+                            """,
+                            (order_id, pid, qty, float(p["price"]), round(total, 2)),
                         )
 
-                order_ids = []
-                total_points_earned = 0
-                for pid, qty in cart.items():
-                    p = products[pid]
-                    total = float(p["price"]) * qty
-                    cur.execute(
-                        f"""
-                        INSERT INTO {DB_SCHEMA}.orders
-                            (customer_id, product_id, quantity, total, currency, status)
-                        VALUES (%s, %s, %s, %s, 'USD', 'pending')
-                        RETURNING id
-                        """,
-                        (DEMO_CUSTOMER_ID, pid, qty, round(total, 2)),
-                    )
-                    order_id = cur.fetchone()[0]
-                    order_ids.append(order_id)
+                        cur.execute(
+                            f"""
+                            UPDATE {DB_SCHEMA}.inventory
+                            SET quantity = quantity - %s
+                            WHERE product_id = %s AND quantity >= %s
+                            """,
+                            (qty, pid, qty),
+                        )
 
-                    cur.execute(
-                        f"""
-                        INSERT INTO {DB_SCHEMA}.order_items
-                            (order_id, product_id, quantity, unit_price, line_total)
-                        VALUES (%s, %s, %s, %s, %s)
-                        """,
-                        (order_id, pid, qty, float(p["price"]), round(total, 2)),
-                    )
+                        total_points_earned += int(p["price"]) * qty
 
-                    cur.execute(
-                        f"""
-                        UPDATE {DB_SCHEMA}.inventory
-                        SET quantity = quantity - %s
-                        WHERE product_id = %s AND quantity >= %s
-                        """,
-                        (qty, pid, qty),
-                    )
-
-                    total_points_earned += int(p["price"]) * qty
-
-                # Award loyalty points if active
-                if loyalty_active and total_points_earned > 0:
-                    cur.execute(
-                        f"""
-                        UPDATE {DB_SCHEMA}.customers
-                        SET loyalty_points = loyalty_points + %s
-                        WHERE id = %s
-                        """,
-                        (total_points_earned, DEMO_CUSTOMER_ID),
-                    )
-
-            conn.commit()
+                    # Award loyalty points if active
+                    if loyalty_active and total_points_earned > 0:
+                        cur.execute(
+                            f"""
+                            UPDATE {DB_SCHEMA}.customers
+                            SET loyalty_points = loyalty_points + %s
+                            WHERE id = %s
+                            """,
+                            (total_points_earned, DEMO_CUSTOMER_ID),
+                        )
     except HTTPException:
         raise
     except Exception as e:

@@ -8,13 +8,15 @@ import { LoyaltyTierBadge } from '@/components/badges';
 import { RuntimeChips } from '@/components/runtime';
 import { ThemeProvider, ThemeToggle } from '@/components/theme';
 import { AppProvider, useApp } from '@/lib/store';
+import { prefetch } from '@/lib/useFetch';
 import { CartPage } from '@/pages/CartPage';
 import { HomePage } from '@/pages/HomePage';
 import { OrdersPage } from '@/pages/OrdersPage';
 import { Skeleton } from '@databricks/appkit-ui/react';
 
 // Insights pulls in the echarts-based BarChart; load it on demand so the main bundle stays small.
-const InsightsPage = lazy(() => import('@/pages/InsightsPage').then((m) => ({ default: m.InsightsPage })));
+const loadInsightsPage = () => import('@/pages/InsightsPage');
+const InsightsPage = lazy(() => loadInsightsPage().then((m) => ({ default: m.InsightsPage })));
 import { ProductPage } from '@/pages/ProductPage';
 import { ShopPage } from '@/pages/ShopPage';
 
@@ -34,17 +36,28 @@ function Layout() {
             <Store className="h-5 w-5" /> DataCart
           </Link>
           <nav className="flex flex-wrap gap-1" aria-label="Main">
-            <NavLink to="/" end className={navClass}>
+            <NavLink to="/" end className={navClass} onMouseEnter={() => prefetch('/api/shop/featured')} onFocus={() => prefetch('/api/shop/featured')}>
               Home
             </NavLink>
-            <NavLink to="/shop" className={navClass}>
+            <NavLink to="/shop" className={navClass} onMouseEnter={() => prefetch('/api/shop/products')} onFocus={() => prefetch('/api/shop/products')}>
               Shop
             </NavLink>
-            <NavLink to="/orders" className={navClass}>
+            <NavLink to="/orders" className={navClass} onMouseEnter={() => prefetch('/api/orders')} onFocus={() => prefetch('/api/orders')}>
               Orders
             </NavLink>
             {features.insights_active && (
-              <NavLink to="/insights" className={navClass}>
+              <NavLink
+                to="/insights"
+                className={navClass}
+                onMouseEnter={() => {
+                  void loadInsightsPage();
+                  prefetch('/api/insights');
+                }}
+                onFocus={() => {
+                  void loadInsightsPage();
+                  prefetch('/api/insights');
+                }}
+              >
                 Insights
               </NavLink>
             )}

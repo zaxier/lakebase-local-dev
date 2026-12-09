@@ -15,6 +15,7 @@ import type { Product } from '@/lib/api';
 import { effectivePrice, money } from '@/lib/format';
 import { useApp } from '@/lib/store';
 import { TONE } from '@/lib/tones';
+import { prefetch } from '@/lib/useFetch';
 
 /** One style per seeded category; unknown categories fall back to a neutral slate tile. */
 const CATEGORY_STYLE: Record<string, { icon: typeof Tag; gradient: string }> = {
@@ -85,9 +86,10 @@ export function PriceDisplay({ product, size = 'text-lg' }: { product: Product; 
 
 export function ProductCard({ product }: { product: Product }) {
   const { addToCart } = useApp();
+  const warmProduct = () => prefetch(`/api/shop/products/${product.id}`);
   return (
-    <Card className="overflow-hidden flex flex-col py-0 gap-0">
-      <Link to={`/product/${product.id}`} className="relative block">
+    <Card className="overflow-hidden flex flex-col py-0 gap-0" onMouseEnter={warmProduct}>
+      <Link to={`/product/${product.id}`} onFocus={warmProduct} className="relative block">
         <ProductArt category={product.category} className="h-36 w-full" />
         <div className="absolute top-2 left-2 flex flex-col gap-1 items-start">
           <PromoBadge text={product.badge_text} discount={product.discount_pct} />
@@ -95,7 +97,7 @@ export function ProductCard({ product }: { product: Product }) {
       </Link>
       <CardContent className="flex flex-col gap-2 p-4 flex-1">
         <div className="text-xs uppercase tracking-wide text-muted-foreground">{product.category}</div>
-        <Link to={`/product/${product.id}`} className="font-semibold leading-tight hover:text-primary">
+        <Link to={`/product/${product.id}`} onFocus={warmProduct} className="font-semibold leading-tight hover:text-primary">
           {product.name}
         </Link>
         {product.review_count > 0 ? (
