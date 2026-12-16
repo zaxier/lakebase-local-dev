@@ -12,6 +12,7 @@ services:
       PGSSLMODE: require
       PGOPTIONS: ${PGOPTIONS:-}
       ENDPOINT_NAME: ${ENDPOINT_NAME:?Run make dev-lakebase to generate .env.lakebase}
+      SEED_LOCAL: "0"
     depends_on:
       postgres:
         condition: service_healthy

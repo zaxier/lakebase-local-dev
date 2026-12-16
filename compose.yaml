@@ -24,7 +24,7 @@ services:
     command:
       - sh
       - -c
-      - python -m alembic upgrade head && exec python -m uvicorn app:app --host 0.0.0.0 --port 8000 --reload
+      - python -m alembic upgrade head && if [ "${SEED_LOCAL:-0}" = "1" ]; then python scripts/seed_local.py; fi && exec python -m uvicorn app:app --host 0.0.0.0 --port 8000 --reload
     environment:
       PGHOST: postgres
       PGPORT: "5432"
@@ -34,6 +34,7 @@ services:
       PGSSLMODE: disable
       DB_SCHEMA: ecommerce
       APP_RUNTIME: docker
+      SEED_LOCAL: ${SEED_LOCAL:-0}
       # Unset on macOS/Linux. scripts/devctl.sh sets polling on Windows, where
       # Docker Desktop bind mounts do not deliver file events to the reloader.
       WATCHFILES_FORCE_POLLING:

@@ -22,7 +22,8 @@ Usage: bash scripts/devctl.sh <command> [args]
 Commands (same as the make targets):
   init [flags]        Choose machine type, runtime, and Lakebase settings (writes lakebase.config)
   status              Show the runtime and machine type in effect
-  dev-local           Start with a local database
+  dev-local           Start with a local database (SEED=1 loads synthetic fixtures; reviews stay empty)
+  seed-local          Load synthetic fixtures into a running dev-local database (never Lakebase)
   dev-lakebase        Start against this Git branch's Lakebase branch
   refresh-lakebase    Refresh the Lakebase credential and restart only the backend
   url                 Print this worktree's storefront URL
@@ -111,14 +112,44 @@ docker_check() {
         jq -e '.services.backend.environment.WATCHFILES_FORCE_POLLING == null' >/dev/null
     WATCHFILES_FORCE_POLLING=true "${COMPOSE[@]}" config --format json |
         jq -e '.services.backend.environment.WATCHFILES_FORCE_POLLING == "true"' >/dev/null
+    # Local synthetic seeding is off by default, enabled only via SEED_LOCAL=1,
+    # and forced off in Lakebase mode even when SEED_LOCAL=1 is exported.
+    env -u SEED_LOCAL "${COMPOSE[@]}" config --format json |
+        jq -e '.services.backend.environment.SEED_LOCAL == "0"' >/dev/null
+    SEED_LOCAL=1 "${COMPOSE[@]}" config --format json |
+        jq -e '.services.backend.environment.SEED_LOCAL == "1"' >/dev/null
+    SEED_LOCAL=1 PGHOST=lakebase.example PGUSER=developer@example.com PGPASSWORD=test \
+        PGOPTIONS='-c role=datacart_storefront_owner' \
+        ENDPOINT_NAME=projects/test/branches/test/endpoints/primary \
+        "${COMPOSE[@]}" -f compose.yaml -f compose.lakebase.yaml config --format json |
+        jq -e '.services.backend.environment.SEED_LOCAL == "0"' >/dev/null
     echo "Docker Compose configuration checks passed."
+}
+
+resolve_seed_local() {
+    local value="${SEED:-${SEED_LOCAL:-0}}"
+    case "$value" in
+        "" | 0) export SEED_LOCAL=0 ;;
+        1) export SEED_LOCAL=1 ;;
+        *) die "SEED must be 0 or 1 (got '$value')." ;;
+    esac
 }
 
 run_docker() {
     docker_setup
     case "$command_name" in
-        dev-local) run_exec "${COMPOSE[@]}" up --build ;;
+        dev-local)
+            resolve_seed_local
+            run_exec "${COMPOSE[@]}" up --build
+            ;;
+        seed-local)
+            if ! "${COMPOSE[@]}" ps --status running --services 2>/dev/null | grep -qx postgres; then
+                die "Local PostgreSQL container is not running; start it with 'make dev-local' (seed-local never runs against Lakebase)."
+            fi
+            run "${COMPOSE[@]}" exec -T backend python scripts/seed_local.py
+            ;;
         dev-lakebase)
+            export SEED_LOCAL=0
             provision_lakebase
             run_exec "${LAKEBASE_COMPOSE[@]}" up --build
             ;;
@@ -149,8 +180,15 @@ run_docker() {
 run_native() {
     local action
     case "$command_name" in
-        dev-local) action=local ;;
-        dev-lakebase) action=lakebase ;;
+        dev-local)
+            resolve_seed_local
+            action=local
+            ;;
+        seed-local) action=seed-local ;;
+        dev-lakebase)
+            export SEED_LOCAL=0
+            action=lakebase
+            ;;
         refresh-lakebase) action=refresh ;;
         url) action=url ;;
         dev-down) action=down ;;
@@ -168,7 +206,7 @@ run_native() {
 check_common() {
     local test_file
     # These checks need only the Python standard library, so Docker users may use 3.9.
-    for test_file in test_git_hooks.py test_init.py test_devctl.py test_runtime_info.py test_lockfiles.py; do
+    for test_file in test_git_hooks.py test_init.py test_devctl.py test_runtime_info.py test_lockfiles.py test_seed_local.py; do
         DATACART_PYTHON_MIN=3.9 bash "$SCRIPT_DIR/python.sh" -m unittest discover -s tests -p "$test_file"
     done
     bash "$SCRIPT_DIR/dev-context-id.sh" --self-test
@@ -208,7 +246,7 @@ case "$command_name" in
         check_common
         if [[ "$DEV_RUNTIME" == "docker" ]]; then run_docker; else run_native; fi
         ;;
-    dev-local | dev-lakebase | refresh-lakebase | url | compose | dev-down | dev-destroy)
+    dev-local | seed-local | dev-lakebase | refresh-lakebase | url | compose | dev-down | dev-destroy)
         require_runtime
         if [[ "$DEV_RUNTIME" == "docker" ]]; then run_docker "$@"; else run_native; fi
         ;;

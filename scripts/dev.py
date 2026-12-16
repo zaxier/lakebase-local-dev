@@ -524,6 +524,8 @@ class Runtime:
                 else:
                     self.provision()
                 self.run_command("migrations", [self.python, "-m", "alembic", "upgrade", "head"])
+                if mode == "local" and (os.environ.get("SEED_LOCAL") or os.environ.get("SEED") or "0") == "1":
+                    self.run_command("seed-local", [self.python, self.root / "scripts/seed_local.py"])
                 if os.name != "nt":
                     self.backend_socket = socket.socket()
                     self.backend_socket.bind(("127.0.0.1", 0))
@@ -585,7 +587,7 @@ class Runtime:
             self.run(action)
             return
         try:
-            operation = "stop" if action in {"down", "destroy"} else "info" if action == "url" else action
+            operation = "stop" if action in {"down", "destroy"} else "info" if action in {"url", "seed-local"} else action
             response = self.request(operation)
         except (OSError, ValueError, KeyError):
             # Never treat an unresponsive but locked runner as stale.
@@ -595,6 +597,27 @@ class Runtime:
             if action not in {"down", "destroy"}:
                 raise DevError("Development is not running; start make dev-local or make dev-lakebase.")
             response = {"state": previous}
+        if action == "seed-local":
+            state = response["state"]
+            if state.get("mode") != "local" or state.get("phase") != "ready" or not state.get("database_port"):
+                raise DevError("Local PGlite session is not running; start make dev-local first (seed-local never runs against Lakebase).")
+            seed_env = clean_environment(dict(os.environ))
+            seed_env.update(
+                DB_MODE="pglite",
+                PGHOST="127.0.0.1",
+                PGPORT=str(state["database_port"]),
+                PGUSER="postgres",
+                PGPASSWORD="postgres",
+                PGDATABASE="postgres",
+                PGSSLMODE="disable",
+            )
+            subprocess.run(
+                [venv_python(self.root), self.root / "scripts/seed_local.py"],
+                cwd=self.root,
+                env=seed_env,
+                check=True,
+            )
+            return
         if action in {"down", "destroy"}:
             # Hold the lock through deletion to prevent racing a new startup.
             deadline = time.monotonic() + 35
@@ -623,7 +646,7 @@ class Runtime:
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("command", choices=("local", "lakebase", "url", "refresh", "down", "destroy", "setup", "check"))
+    parser.add_argument("command", choices=("local", "seed-local", "lakebase", "url", "refresh", "down", "destroy", "setup", "check"))
     args = parser.parse_args()
     # Service output is UTF-8; a Windows pipe defaults to a narrower code page.
     for stream in (sys.stdout, sys.stderr):

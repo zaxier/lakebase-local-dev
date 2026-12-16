@@ -22,6 +22,7 @@ RECORDER = r'''
     printf 'ENV COMPOSE_PROJECT_NAME=%s\n' "${COMPOSE_PROJECT_NAME:-}"
     printf 'ENV MSYS_NO_PATHCONV=%s\n' "${MSYS_NO_PATHCONV:-}"
     printf 'ENV WATCHFILES_FORCE_POLLING=%s\n' "${WATCHFILES_FORCE_POLLING:-}"
+    printf 'ENV SEED_LOCAL=%s\n' "${SEED_LOCAL:-}"
 } >>"$STUB_LOG"
 '''
 
@@ -34,6 +35,7 @@ class DevctlTests(unittest.TestCase):
         self.checkout.env["STUB_LOG"] = str(self.log)
         self.checkout.stub("docker", RECORDER + r'''
 if [[ "$*" == *"port frontend 80"* && -n "${STUB_PORT:-}" ]]; then printf '%s\n' "$STUB_PORT"; fi
+if [[ "$*" == *"ps --status running --services"* && -n "${STUB_SERVICES:-}" ]]; then printf '%s\n' "$STUB_SERVICES"; fi
 exit 0
 ''')
         # A stand-in interpreter: passes python.sh's version probe and records real runs.
@@ -86,7 +88,36 @@ exit 0
         self.assertEqual(call["args"], ["compose", "-p", project, "up", "--build"])
         self.assertEqual(call["env"]["COMPOSE_PROJECT_NAME"], project)
         self.assertEqual(call["env"]["WATCHFILES_FORCE_POLLING"], "")
+        self.assertEqual(call["env"]["SEED_LOCAL"], "0")
         self.assertIn(f"docker compose -p {project} up --build", result.stdout)
+
+    def test_docker_dev_local_seed_option_and_seed_local_guard(self):
+        self.configure("docker")
+        result = self.devctl("dev-local", env={"SEED": "1"})
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.calls()[-1]["env"]["SEED_LOCAL"], "1")
+
+        bad = self.devctl("dev-local", env={"SEED": "yes"})
+        self.assertEqual(bad.returncode, 1)
+        self.assertIn("SEED must be 0 or 1", bad.stderr)
+
+        # dev-lakebase always forces SEED_LOCAL=0 even if SEED=1 is exported.
+        self.log.unlink()
+        lb = self.devctl("dev-lakebase", env={"SEED": "1", "SEED_LOCAL": "1"})
+        self.assertEqual(lb.returncode, 0, lb.stderr)
+        self.assertEqual(self.calls()[-1]["env"]["SEED_LOCAL"], "0")
+
+        # seed-local refuses when postgres is not running (e.g. Lakebase mode or stopped stack).
+        self.log.unlink()
+        no_pg = self.devctl("seed-local", env={"STUB_SERVICES": "backend\nfrontend"})
+        self.assertEqual(no_pg.returncode, 1)
+        self.assertIn("Local PostgreSQL container is not running", no_pg.stderr)
+
+        # seed-local runs inside backend when local postgres is running.
+        self.log.unlink()
+        ok = self.devctl("seed-local", env={"STUB_SERVICES": "postgres\nbackend\nfrontend"})
+        self.assertEqual(ok.returncode, 0, ok.stderr)
+        self.assertEqual(self.calls()[-1]["args"][3:], ["exec", "-T", "backend", "python", "scripts/seed_local.py"])
 
     def test_context_id_skips_a_python3_that_cannot_run(self):
         # On Windows the Microsoft Store alias is on PATH but only prints an install hint.
@@ -108,7 +139,8 @@ exit 0
 
     def test_native_commands_map_to_supervisor_actions(self):
         self.configure("native")
-        for command, action in (("dev-lakebase", "lakebase"), ("refresh-lakebase", "refresh"),
+        for command, action in (("dev-lakebase", "lakebase"), ("seed-local", "seed-local"),
+                                ("refresh-lakebase", "refresh"),
                                 ("url", "url"), ("dev-down", "down"), ("dev-destroy", "destroy")):
             self.log.unlink(missing_ok=True)
             result = self.devctl(command)
@@ -215,7 +247,8 @@ class LineEndingTests(unittest.TestCase):
             "Makefile", "Dockerfile", "frontend/Dockerfile", "frontend/nginx.conf", "compose.yaml",
             "compose.lakebase.yaml", "lakebase.config.example", ".githooks/post-checkout",
             "scripts/devctl.sh", "scripts/init.sh", "scripts/python.sh", "scripts/dev.py",
-            "scripts/dev/pglite.mjs", "frontend/dev.mjs", "migrations/script.py.mako", "alembic.ini",
+            "scripts/seed_local.py", "scripts/dev/pglite.mjs", "frontend/dev.mjs",
+            "migrations/script.py.mako", "alembic.ini",
         ]
         result = subprocess.run(["git", "check-attr", "eol", "--", *paths], cwd=SOURCE,
                                 capture_output=True, text=True, check=True)

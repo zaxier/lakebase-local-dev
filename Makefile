@@ -18,8 +18,11 @@ endif
 ifdef DEV_PLATFORM
 export DEV_PLATFORM
 endif
+ifdef SEED
+export SEED
+endif
 
-.PHONY: help status init dev-local dev-lakebase refresh-lakebase url compose dev-down dev-destroy hooks-install hooks-uninstall bundle-validate deploy deploy-db deploy-app check check-common
+.PHONY: help status init dev-local seed-local dev-lakebase refresh-lakebase url compose dev-down dev-destroy hooks-install hooks-uninstall bundle-validate deploy deploy-db deploy-app check check-common
 
 .DEFAULT_GOAL := help
 
@@ -34,8 +37,11 @@ status: ## Show the runtime and machine type in effect, and where each came from
 init: ## Choose machine type, docker or native runtime, and Lakebase settings (ARGS='--help')
 	@bash scripts/init.sh $(ARGS)
 
-dev-local: ## Start with a local database (docker: PostgreSQL container; native: in-memory PGlite)
+dev-local: ## Start with a local database (SEED=1 loads synthetic fixtures; reviews stay empty)
 	@$(DEVCTL) dev-local
+
+seed-local: ## Load synthetic fixtures into a running dev-local database (never Lakebase)
+	@$(DEVCTL) seed-local
 
 dev-lakebase: ## Start against this Git branch's Lakebase branch
 	@$(DEVCTL) dev-lakebase

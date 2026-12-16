@@ -70,7 +70,8 @@ worktree's settings: `make init` offers to copy them.
 
 | Command | Docker runtime | Native runtime |
 | --- | --- | --- |
-| `make dev-local` | Compose with PostgreSQL | PGlite, FastAPI, Vite |
+| `make dev-local` (`SEED=1` optional) | Compose with PostgreSQL (`SEED=1` loads synthetic local fixtures) | PGlite, FastAPI, Vite (`SEED=1` loads synthetic local fixtures) |
+| `make seed-local` | Load synthetic fixtures into a running local PostgreSQL container | Load synthetic fixtures into a running local PGlite session |
 | `make dev-lakebase` | Compose with `compose.lakebase.yaml` | FastAPI and Vite against Lakebase |
 | `make refresh-lakebase` | New credential; recreates only the backend container | New credential; restarts only the backend process |
 | `make url` | Storefront URL from Compose | Storefront URL from the session |
@@ -184,7 +185,13 @@ make dev-destroy  # Also deletes only this branch context's local database data.
 ```
 
 Alembic migrations run automatically before the backend starts. A fresh
-PostgreSQL volume creates an empty `ecommerce` schema; Alembic does not load fixtures.
+PostgreSQL volume creates an empty `ecommerce` schema by default (`SEED=0`).
+Pass `SEED=1` (`make dev-local SEED=1`) or run `make seed-local` against a
+running local stack to idempotently populate clearly synthetic fixtures
+(`Product-1`..`Product-6`, `Customer-1`..`Customer-2`, inventory, and two
+example orders). `ecommerce.reviews` is intentionally left empty so local
+fixtures mirror real-world incomplete seed data. Both `SEED=1` and
+`make seed-local` refuse to run against Lakebase.
 Run `make dev-down` before switching branches in the same checkout so the old
 branch context does not keep running.
 
